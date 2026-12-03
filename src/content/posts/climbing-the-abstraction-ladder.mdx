@@ -71,6 +71,14 @@ Because it's just files, everything else I already have works too. The folder is
 
 It's also portable. Anything more exotic needs special software just to open it. A vector database has to be installed and running. Even something as widespread as **SQLite** needs a program to read the file, and **Git** can't show a useful diff of it. A folder of **Markdown** opens in any editor on any machine, and **Git** stores it efficiently.
 
+## Every Repository on One Disk
+
+Early on I cloned every repository at work onto my laptop, close to a hundred of them, side by side in one folder. Instead of starting an agent inside the one repository I'm working in, I start it in my home folder, where it can see all of the code and the notes at once.
+
+That turned out to matter more than I expected. Most interesting questions cross a repository boundary: who calls this endpoint, which services still read this column, how another team already solved the same problem. With everything on disk, each of those is one `grep`, and the agent answers it the same way it searches the notes.
+
+The catch is that a local copy goes stale. A hook checks whether a repository is behind before an agent reads it, and warns the agent if it is, so it doesn't plan against last month's code.
+
 Don't overthink it. Boring is better.
 
 # Keeping It Up to Date
