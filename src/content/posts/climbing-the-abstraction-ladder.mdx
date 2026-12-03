@@ -3,12 +3,12 @@ title: "Climbing the Abstraction Ladder with AI Agents"
 slug: "climbing-the-abstraction-ladder"
 date: "2026-11-14"
 hero: "/images/climbing-the-abstraction-ladder-hero.jpg"
-description: "_14th November 2026 · 11 minute read_"
+description: "_14th November 2026 · 10 minute read_"
 type: "post"
 ---
 
 
-> The most valuable code I've ever written is a folder full of Markdown files that only exists on my machine. This post covers why I think that boring choice is the right one, and what I've learned from a few months of writing the rules that go in it. Most of those lessons came from rules that went wrong: a line that went out of date, a rule that was followed perfectly to a bad result, a rule nobody could measure, and a report I believed without checking. There's also one moment where it all worked the way I hoped.
+> The most valuable code I've ever written is a folder full of Markdown files that only exists on my machine. This post covers why I think that boring choice is the right one, how I keep it up to date, and two rules I got wrong along the way.
 
 # Context
 
@@ -54,14 +54,6 @@ The difference is where those files live and who can see them. Each tool keeps i
 So I took the same idea and moved it somewhere I can see it. The index file in that tool's hidden memory folder now starts with one line, pointing at my folder instead.
 
 Owning the folder also means I can switch. When a better model comes out, or I want a second opinion from a different tool, the new one starts with everything the old one knew. The context lives in my folder, and every tool reads it.
-
-## Markdown Is Just Enough Formatting
-
-**Markdown** is about as little formatting as you can get away with. A heading, a list, a code block, a link. That's enough for me to open a lesson and find what I need in a few seconds when I want to check what an agent has been told.
-
-It also stays out of the model's way. Everything in a file the agent loads uses up part of its context window, and markup is the part that carries no meaning. **Markdown** adds almost nothing on top of the words. **JSON** or **HTML** would spend a good share of every file on quotes, braces and tags. And models have read an enormous amount of **Markdown**, so they read it and write it well without being told how.
-
-A few lines of front matter at the top of each file, such as a title, a date and a type, give the notes some structure without turning them into a database.
 
 ## The Filesystem Already Knows How to Search
 
@@ -110,41 +102,23 @@ The folder holds what I know. Each repository should hold what's true about its 
 
 Now when an agent starts work in any repository, it knows where to look first, and what it finds is laid out the same way every time.
 
-# Lessons From Writing the Rules
+# Two Rules I Got Wrong
 
-The folder being boring is what lets me spend my time on what goes in it. That turned out to be the hard part, and most of what I've learned came from rules I wrote badly.
+Because the folder is boring, the hard part is what goes in it. Two examples taught me the most.
 
-## A Wrong Line Is Worse Than No Line
+## The Instructions File Was the Bug
 
-If an instructions file is **missing** something, an agent falls back to reading the code, which is the truth. If it says something **wrong**, the agent trusts it, because saving that effort is the whole reason the file exists.
+I tracked down a bug where a page did a full navigation after signing in, and lost the person's place. The fix was easy. The cause was more interesting. The project's instructions file said, in plain words, that after signing in the page had to navigate to a new URL. That wasn't true, but whoever wrote the code had followed it faithfully.
 
-I once tracked down a bug where a page did a full navigation after signing in. The project's instructions file said it had to. It didn't, but whoever wrote the code had followed the file faithfully. In my own file, a line naming the time zone for log timestamps was wrong four days later, and so were the next four attempts to fix it. The version that stuck tells the agent to run `date`.
+If an instructions file is **missing** something, an agent falls back to reading the code, which is the truth. If it says something **wrong**, the agent trusts it, because saving that effort is the whole reason the file exists. A wrong line is worse than no line.
 
-A rule that states a fact about the environment freezes that fact. The environment doesn't stay frozen.
+## The Rule That Was Followed Perfectly
 
-## A Rule Can Be Followed Perfectly and Still Fail
+I keep a file of open questions that only I can answer, and any session that has my attention is meant to raise one. After two sessions asked me the same question 17 minutes apart, I added a rule: don't ask again about an item that's waiting for a reply.
 
-I keep a file of open questions that only I can answer, and sessions are meant to raise them with me. After two sessions asked me the same one 17 minutes apart, I added a rule: don't ask again about an item that's waiting for a reply. Four days later every item was waiting, and nothing was raised for two days, with a deadline running.
+Four days later every item in the file was waiting for a reply. Sessions read the file, applied the rule correctly, and raised nothing for two days, while one of the items had a deadline running. The duplicate question had cost me a few seconds. The silence cost two days.
 
-The test I use now for any "don't do X" rule: **if an agent obeys this perfectly, every time, what does it end up doing?** If the answer is "nothing", the rule needs a floor. Here, the floor is to ask again after a day.
-
-## If You Can't Measure a Rule, It's a Suggestion
-
-My rule on code comments said to keep them to a minimum and match the surrounding code. In a heavily commented module, an agent read that as permission and opened pull requests where 16% of the added lines were comments. It followed the rule. The rule allowed it.
-
-A number fixed it: comment lines under about 10% of added lines, no matter what the neighbouring code looks like, plus the two commands to measure it. Agents still overshoot now and then, but they measure it and fix it before I see the pull request.
-
-## An Agent's Report Is a Claim
-
-A read only audit flagged a file as depending on something we were retiring, based on a field name that only looked similar. Overnight, a different agent took that finding as fact and opened a pull request deleting the code. I caught it in review, but only because I knew that corner of the codebase.
-
-The question I ask now: **if I believe this, will I skip a check I would otherwise have run?** If yes, check it, whether the report came from an agent or from me.
-
-## Sometimes It Works
-
-A few weeks in, a subagent working on an unrelated fix stopped to verify a conclusion before stating it, and cited one of the lessons by name as the reason. A different session had written that lesson weeks earlier, about a different problem.
-
-A mistake made once, written down once, and avoided by an agent that never saw the original mistake. That's the entire point.
+The test I use now for any "don't do X" rule is: **if an agent obeys this perfectly, every time, what does it end up doing?** If the answer is "nothing", the rule needs a floor. Here, the floor is to ask again once an item has waited a day.
 
 # What I'd Tell Someone Starting Out
 
@@ -153,8 +127,6 @@ A mistake made once, written down once, and avoided by an agent that never saw t
 - **Write down why, as well as what.** "Don't replace this constant" is a rule. "This constant exists because the table has hundreds of millions of rows" is context, and context generalises.
 - **Treat your instructions file like production code.** Review changes to it. Delete lines that are no longer true. A stale line is worse than a missing one.
 - **Ask what a rule does when it's obeyed perfectly.** If the answer is "nothing", give it a floor.
-- **Give your rules a number and a way to check it.** A rule you can't measure is a suggestion.
-- **Verify reports that would let you skip a check.** Including your own, and including the ones that sound most confident.
 
 The work hasn't gone away. A lot of it has moved from writing code to writing down what the code can't tell you, and checking that what I wrote down is still true. That turns out to be most of the job of a senior engineer anyway. It's just a lot more obvious when your team doesn't remember yesterday.
 
