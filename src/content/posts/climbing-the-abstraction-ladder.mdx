@@ -3,12 +3,12 @@ title: "Climbing the Abstraction Ladder with AI Agents"
 slug: "climbing-the-abstraction-ladder"
 date: "2026-11-14"
 hero: "/images/climbing-the-abstraction-ladder-hero.jpg"
-description: "_14th November 2026 · 9 minute read_"
+description: "_14th November 2026 · 11 minute read_"
 type: "post"
 ---
 
 
-> This post covers what I've learned from a few months of keeping a shared set of written notes and rules for the AI agents I work with. Most of the lessons came from rules I wrote that went wrong: a line that went out of date, a rule that was followed perfectly to a bad result, a rule nobody could measure, and a report I believed without checking. There's also one moment where it all worked the way I hoped.
+> The most useful thing I've built for working with AI agents is a folder of Markdown files. This post covers why I think that boring choice is the right one, and what I've learned from a few months of writing the rules that go in it. Most of those lessons came from rules that went wrong: a line that went out of date, a rule that was followed perfectly to a bad result, a rule nobody could measure, and a report I believed without checking. There's also one moment where it all worked the way I hoped.
 
 # Context
 
@@ -24,7 +24,7 @@ A new human engineer would have made exactly the same change. What was missing w
 
 > ℹ️ I use a few different agent tools day to day. Nothing in this post is specific to one of them, and I'm deliberately not going to talk about the details of the systems we build at work.
 
-# The Setup
+# A Folder of Markdown Files
 
 The core of what I built is boring, which I think is a good thing. It's a folder of **Markdown** files that every agent tool I use reads and writes.
 
@@ -35,7 +35,43 @@ The core of what I built is boring, which I think is a good thing. It's a folder
 
 That's it. No vector database, no clever retrieval. The instructions file links out to the lessons by topic, so an agent about to touch, say, **Terraform** knows which notes to open first.
 
-Over a few months this grew to a couple of hundred lessons. And the lessons themselves taught me a fair bit about how agents actually use what you give them.
+Over a few months this grew to a couple of hundred lessons.
+
+# Why Boring Works
+
+It's tempting to reach for something cleverer: a database, embeddings, a retrieval service. I didn't, and I keep finding reasons to be glad.
+
+## The Agents Already Do This
+
+The agent tools I use already keep memory this way. One of them stores what it learns about me as a folder of Markdown files with a small index file, in a hidden directory in my home folder. Others keep instructions files in each repository, or a list of saved memories behind a settings page. Underneath, it's the same idea every time: the model reads some text before it starts, and writes some text when it learns something.
+
+The difference is where those files live and who can see them. Each tool keeps its own copy, in its own format, somewhere you don't usually look, and none of them share. Something one tool learns on Monday is invisible to a different tool on Tuesday.
+
+So I took the same idea and moved it somewhere I can see it. The index file in that tool's hidden memory folder now starts with one line, pointing at my folder instead.
+
+## Markdown Is Just Enough Formatting
+
+**Markdown** is about as little formatting as you can get away with. A heading, a list, a code block, a link. That's enough for me to open a lesson and find what I need in a few seconds when I want to check what an agent has been told.
+
+It also stays out of the model's way. Everything in a file the agent loads uses up part of its context window, and markup is the part that carries no meaning. **Markdown** adds almost nothing on top of the words. **JSON** or **HTML** would spend a good share of every file on quotes, braces and tags. And models have read an enormous amount of **Markdown**, so they read it and write it well without being told how.
+
+A few lines of front matter at the top of each file, such as a title, a date and a type, give the notes some structure without turning them into a database.
+
+## The Filesystem Already Knows How to Search
+
+The folder now holds about 650 files and nearly three million words, most of it daily logs. Finding every note that mentions advisory locks is one command, and it takes about 15 milliseconds.
+
+```sh
+$ grep -rli "advisory lock" --include='*.md' ~/notes
+```
+
+Agents are already good at this. The coding agents I use find their way around a codebase with `grep` and file name patterns, and they use the same tools on the notes without being taught. There's no index to rebuild when a file changes and nothing to drift out of sync. When a search misses something, I can run the same command myself and see why.
+
+Because it's just files, everything else I already have works too. The folder is a **Git** repository, so I can see what changed and undo a bad change.
+
+Don't overthink it. Boring is better.
+
+The folder being boring is what lets me spend my time on what goes in it. That turned out to be the hard part, and most of what I've learned came from rules I wrote badly.
 
 # Lesson 1: A Wrong Line Is Worse Than No Line
 
@@ -100,7 +136,8 @@ A mistake made once, written down once, and avoided by an agent that never saw t
 
 # What I'd Tell Someone Starting Out
 
-- **Start with a plain folder of text.** You can make it clever later. You probably won't need to.
+- **Start with a plain folder of Markdown.** You can make it clever later. You probably won't need to.
+- **Keep it where you can see it.** One folder that every tool reads beats a hidden memory in each tool.
 - **Write down why, as well as what.** "Don't replace this constant" is a rule. "This constant exists because the table has hundreds of millions of rows" is context, and context generalises.
 - **Treat your instructions file like production code.** Review changes to it. Delete lines that are no longer true. A stale line is worse than a missing one.
 - **Ask what a rule does when it's obeyed perfectly.** If the answer is "nothing", give it a floor.
