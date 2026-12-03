@@ -43,6 +43,8 @@ Over a few months this grew to a couple of hundred lessons.
 
 # Why Boring Works
 
+When I think of boring software, I think of [Just Use Postgres for Everything](https://www.amazingcto.com/postgres-for-everything/). Use the one dependable tool you already have until it genuinely stops being enough, because every extra moving part is something else to run, monitor and understand. The same thinking applies here.
+
 It's tempting to reach for something cleverer: a database, embeddings, a retrieval service. I didn't, and I keep finding reasons to be glad.
 
 ## The Agents Already Do This
@@ -52,6 +54,8 @@ The agent tools I use already keep memory this way. One of them stores what it l
 The difference is where those files live and who can see them. Each tool keeps its own copy, in its own format, somewhere you don't usually look, and none of them share. Something one tool learns on Monday is invisible to a different tool on Tuesday.
 
 So I took the same idea and moved it somewhere I can see it. The index file in that tool's hidden memory folder now starts with one line, pointing at my folder instead.
+
+Owning the folder also means I can switch. When a better model comes out, or I want a second opinion from a different tool, the new one starts with everything the old one knew. The context lives in my folder, and every tool reads it.
 
 ## Markdown Is Just Enough Formatting
 
@@ -69,7 +73,7 @@ The folder now holds about 650 files and nearly three million words, most of it 
 $ grep -rli "advisory lock" --include='*.md' ~/notes
 ```
 
-Agents are already good at this. The coding agents I use find their way around a codebase with `grep` and file name patterns, and they use the same tools on the notes without being taught. There's no index to rebuild when a file changes and nothing to drift out of sync. When a search misses something, I can run the same command myself and see why.
+Agents are already good at this. The coding agents I use find their way around a codebase with `grep` and file name patterns, and they use the same tools on the notes without being taught. Compare that with a vector database: something else to download, install, run, back up and keep in sync, before it has answered a single question. Here there's no index to rebuild when a file changes and nothing to drift out of sync. When a search misses something, I can run the same command myself and see why.
 
 Because it's just files, everything else I already have works too. The folder is a **Git** repository, so I can see what changed and undo a bad change.
 
@@ -155,6 +159,8 @@ The only recommendation I will make is to take the time to learn and understand 
 # References
 
 [AGENTS.md](https://agents.md/)
+
+[Just Use Postgres for Everything | Amazing CTO](https://www.amazingcto.com/postgres-for-everything/)
 
 [Classes in TypeScript](/classes-in-typescript)
 
