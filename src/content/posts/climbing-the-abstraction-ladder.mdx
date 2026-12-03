@@ -8,7 +8,7 @@ type: "post"
 ---
 
 
-> The most useful thing I've built for working with agents is a folder of Markdown files. This post covers why I think that boring choice is the right one, and what I've learned from a few months of writing the rules that go in it. Most of those lessons came from rules that went wrong: a line that went out of date, a rule that was followed perfectly to a bad result, a rule nobody could measure, and a report I believed without checking. There's also one moment where it all worked the way I hoped.
+> The most valuable code I've ever written is a folder full of Markdown files that only exists on my machine. This post covers why I think that boring choice is the right one, and what I've learned from a few months of writing the rules that go in it. Most of those lessons came from rules that went wrong: a line that went out of date, a rule that was followed perfectly to a bad result, a rule nobody could measure, and a report I believed without checking. There's also one moment where it all worked the way I hoped.
 
 # Context
 
@@ -16,9 +16,7 @@ Earlier this year I went through the same journey a lot of people did. AI coding
 
 Like any tool, it rewards the time you put into understanding it. So I treated it that way. I invested the time to learn how it actually works, where it falls short, and how to get the best out of it day to day with as little wasted effort as possible.
 
-The first thing I noticed was how much of my day I spent as a very expensive copy and paste machine. I'd open a session, explain the codebase, explain the conventions, explain why a particular thing is the way it is, and then ask for the change. The next day I'd open a new session and explain all of it again.
-
-The goal I set myself was to climb one rung up the abstraction ladder. Instead of directing each session, I wanted to describe where our architecture needed to go, and have agents plan and do the work themselves, with me able to step in whenever I needed to.
+I was spending too much of my day as a very expensive copy and paste machine, explaining the same codebase to a new session every morning. The goal I set myself was to climb one rung up the abstraction ladder. Instead of directing each session, I wanted to describe where our architecture needed to go, and have agents plan and do the work themselves, with me able to step in whenever I needed to.
 
 My worry was never really whether the agents were capable. They're very capable. My worry was the code they were working in. Like most codebases that have been around a while, ours is full of decisions that made sense at the time and aren't written down anywhere.
 
@@ -43,7 +41,7 @@ Over a few months this grew to a couple of hundred lessons.
 
 # Why Boring Works
 
-When I think of boring software, I think of [Just Use Postgres for Everything](https://www.amazingcto.com/postgres-for-everything/). Use the one dependable tool you already have until it genuinely stops being enough, because every extra moving part is something else to run, monitor and understand. It's the same reasoning behind a decision record we wrote at work: use PostgreSQL for nearly everything, including full-text search, and accept that it isn't as good as a dedicated search engine. The same thinking applies here.
+When I think of boring software, I think of [Just Use Postgres for Everything](https://www.amazingcto.com/postgres-for-everything/). **PostgreSQL** is around 30 years old, and it runs some of the most important databases on the planet. It's rock solid because it needs to be, and boring because it needs to be. Use the one dependable tool you already have until it genuinely stops being enough, because every extra moving part is something else to run, monitor and understand. It's the same reasoning behind a decision record we wrote at work: use PostgreSQL for nearly everything, including full-text search, and accept that it isn't as good as a dedicated search engine. The same thinking applies here.
 
 It's tempting to reach for something cleverer: a database, embeddings, a retrieval service. I didn't, and I keep finding reasons to be glad.
 
@@ -79,6 +77,8 @@ Plain text search finds words, not meaning. A search for "deadlock" won't find a
 
 Because it's just files, everything else I already have works too. The folder is a **Git** repository, so I can see what changed and undo a bad change.
 
+It's also portable. Anything more exotic needs special software just to open it. A vector database has to be installed and running. Even something as widespread as **SQLite** needs a program to read the file, and **Git** can't show a useful diff of it. A folder of **Markdown** opens in any editor on any machine, and **Git** stores it efficiently.
+
 Don't overthink it. Boring is better.
 
 # Keeping It Up to Date
@@ -96,6 +96,8 @@ That one script is the reason the daily log actually exists. Before it, the log 
 Daily logs pile up quickly, so they're rolled up. Each week's daily files are summarised into a weekly file: what happened, the key decisions, and the notable work. An agent that needs last month's context reads four weekly files instead of thirty daily ones.
 
 The dream cycle runs a few times a day. It reads the recent logs, does the weekly roll up when one is due, and promotes anything that has come up three or more times into a lesson. It runs on a schedule, and whenever I end the day by typing "sweet dreams ♥️". It's a slightly silly prompt, and I've grown quite attached to it.
+
+I'm honestly not sure how much value the dream cycle adds. It's what produces most of the longer lived lessons and decisions in the folder, but mostly because I haven't written something that does that automatically. Perhaps its real value is one line in its instructions: only write something down as a fact if it has come up three times. A single session is often wrong. Three separate sessions running into the same thing usually aren't. [OpenClaw](https://docs.openclaw.ai/concepts/dreaming) has a fuller version of the same idea, which it also calls dreaming, and it scores how often something comes up before it promotes it to long term memory.
 
 ## A Predictable Starting Point in Every Repository
 
@@ -164,6 +166,4 @@ The only recommendation I will make is to take the time to learn and understand 
 
 [Just Use Postgres for Everything | Amazing CTO](https://www.amazingcto.com/postgres-for-everything/)
 
-[Classes in TypeScript](/classes-in-typescript)
-
-[Immutability in Go](/immutability-in-go)
+[Dreaming | OpenClaw](https://docs.openclaw.ai/concepts/dreaming)
