@@ -3,12 +3,12 @@ title: "My Most Boring Project Is My Most Valuable"
 slug: "my-most-boring-project"
 date: "2026-11-14"
 hero: "/images/my-most-boring-project-hero.jpg"
-description: "_14th November 2026 · 10 minute read_"
+description: "_14th November 2026 · 9 minute read_"
 type: "post"
 ---
 
 
-> The most valuable code I've ever written is a folder full of Markdown files that only exists on my machine. This post covers why I think that boring choice is the right one, how I keep it up to date, and two rules I got wrong along the way.
+> The most valuable code I've ever written is a folder full of Markdown files that only exists on my machine. The setup is boring, and plenty of people have landed on something similar. This post is about the parts that weren't obvious: two rules I got wrong, why a small map over a large archive works, and the one line in my agent's "dream" cycle that I think matters most.
 
 # Context
 
@@ -26,115 +26,73 @@ A new human engineer would have made exactly the same change. What was missing w
 
 > ℹ️ I use a few different agent tools. Most of this post applies to any of them, and where something is specific to one tool I'll say so. I'm deliberately not going to talk about the details of the systems we build at work.
 
-# A Folder of Markdown Files
+# The Setup, Briefly
 
-The core of what I built is boring, which I think is a good thing. It's a folder of **Markdown** files that every agent tool I use reads and writes.
+The core of what I built is boring, which I think is a good thing. It's a folder of **Markdown** files in **Git** on my laptop, and every agent tool I use reads and writes it.
 
-- **One instructions file.** It's the single source of truth for all of the tools, and each tool's expected location is a symlink to it. Every session loads it, every time.
-- **A daily log.** Every session appends what it did, what it decided and why, with a timestamp.
-- **Lessons.** Short notes about things that went wrong, why they went wrong, and the rule that would have prevented it.
-- **A "dream" cycle.** A scheduled agent reads the raw daily logs and looks for patterns. Anything that turns up three or more times gets promoted into a lesson. It also writes a short diary entry about what it noticed.
+I'm far from the only person to land here. Plenty of people have [settled on a folder of Markdown in Git](https://thenewstack.io/markdown-agent-memory-moat) as memory for their agents. Coding agents already search with `grep` rather than a vector database, and coding tools are [close to interchangeable](https://ghuntley.com/replaced/), so keeping the memory outside any one of them is the obvious move. I won't argue for any of that again. It's the same instinct as [Just Use Postgres for Everything](https://www.amazingcto.com/postgres-for-everything/). **PostgreSQL** is around 30 years old, rock solid because it needs to be, and boring because it needs to be.
 
-That's it. No vector database, no clever retrieval. The instructions file links out to the lessons by topic, so an agent about to touch, say, **Terraform** knows which notes to open first.
+The folder has four parts.
 
-Over a few months this grew to a couple of hundred lessons.
+- **An instructions file** that every session loads. Each tool's expected location is a symlink to it.
+- **A daily log** that every session appends to: what it did, what it decided, and why.
+- **Lessons**, short notes about what went wrong and the rule that would have prevented it.
+- **A "dream" cycle**, a scheduled agent that reads the logs and decides what's worth keeping.
 
-# Why Boring Works
-
-When I think of boring software, I think of [Just Use Postgres for Everything](https://www.amazingcto.com/postgres-for-everything/). **PostgreSQL** is around 30 years old, and it runs some of the most important databases on the planet. It's rock solid because it needs to be, and boring because it needs to be. Use the one dependable tool you already have until it genuinely stops being enough, because every extra moving part is something else to run, monitor and understand. It's the same reasoning behind a decision record we wrote at work: use PostgreSQL for nearly everything, including full-text search, and accept that it isn't as good as a dedicated search engine. The same thinking applies here.
-
-It's tempting to reach for something cleverer: a database, embeddings, a retrieval service. I didn't, and I keep finding reasons to be glad.
-
-## The Agents Already Do This
-
-The agent tools I use already keep memory this way. One of them stores what it learns about me as a folder of Markdown files with a small index file, in a hidden directory in my home folder. Others keep instructions files in each repository, or a list of saved memories behind a settings page. Underneath, it's the same idea every time: the model reads some text before it starts, and writes some text when it learns something.
-
-The difference is where those files live and who can see them. Each tool keeps its own copy, in its own format, somewhere you don't usually look, and none of them share. Something one tool learns on Monday is invisible to a different tool on Tuesday.
-
-So I took the same idea and moved it somewhere I can see it. The index file in that tool's hidden memory folder now starts with one line, pointing at my folder instead.
-
-Owning the folder also means I can switch. When a better model comes out, or I want a second opinion from a different tool, the new one starts with everything the old one knew. The context lives in my folder, and every tool reads it.
-
-## The Filesystem Already Knows How to Search
-
-The folder now holds about 650 files and nearly three million words, most of it daily logs. Finding every note that mentions advisory locks is one command, and it takes about 15 milliseconds.
-
-```sh
-$ grep -rli "advisory lock" --include='*.md' ~/notes
-```
-
-Agents are already good at this. The coding agents I use find their way around a codebase with `grep` and file name patterns, and they use the same tools on the notes without being taught. Compare that with a vector database: something else to download, install, run, back up and keep in sync, before it has answered a single question. Here there's no index to rebuild when a file changes and nothing to drift out of sync. When a search misses something, I can run the same command myself and see why.
-
-Plain text search finds words, not meaning. A search for "deadlock" won't find a note that only says "the suite hung". In practice it matters less than I expected, because agents try a few different words before they give up, and I can make notes easier to find by writing them with the words I'd search for. If it ever stops being enough, I'd add better search on top of the files I already have, and keep the files.
-
-Because it's just files, everything else I already have works too. The folder is a **Git** repository, so I can see what changed and undo a bad change.
-
-It's also portable. Anything more exotic needs special software just to open it. A vector database has to be installed and running. Even something as widespread as **SQLite** needs a program to read the file, and **Git** can't show a useful diff of it. A folder of **Markdown** opens in any editor on any machine, and **Git** stores it efficiently.
-
-## Every Repository on One Disk
-
-Early on I cloned every repository at work onto my laptop, close to a hundred of them, side by side in one folder. Instead of starting an agent inside the one repository I'm working in, I start it in my home folder, where it can see all of the code and the notes at once.
-
-That turned out to matter more than I expected. Most interesting questions cross a repository boundary: who calls this endpoint, which services still read this column, how another team already solved the same problem. With everything on disk, each of those is one `grep`, and the agent answers it the same way it searches the notes.
-
-The catch is that a local copy goes stale. A hook checks whether a repository is behind before an agent reads it, and warns the agent if it is, so it doesn't plan against last month's code.
-
-Don't overthink it. Boring is better.
-
-# Keeping It Up to Date
-
-A folder of notes is only useful if it gets written to. A few mechanical pieces make sure it does.
-
-## A Hook Makes Sure the Log Gets Written
-
-A rule that says "write to the daily log" is easy to forget at the end of a long session, so it's enforced. In **Claude Code** I use a stop hook: a small script that runs every time the agent tries to finish a turn. It checks whether this session has written to today's log, and if it hasn't, it blocks the stop and tells the agent to write an entry first.
-
-That one script is the reason the daily log actually exists. Before it, the log was written when an agent remembered to.
-
-## Daily Logs Roll Up, and the Agent Dreams
-
-Daily logs pile up quickly, so they're rolled up. Each week's daily files are summarised into a weekly file: what happened, the key decisions, and the notable work. An agent that needs last month's context reads four weekly files instead of thirty daily ones.
-
-The dream cycle runs a few times a day. It reads the recent logs, does the weekly roll up when one is due, and promotes anything that has come up three or more times into a lesson. It runs on a schedule, and whenever I end the day by typing "sweet dreams ♥️". It's a slightly silly prompt, and I've grown quite attached to it.
-
-I'm honestly not sure how much value the dream cycle adds. It's what produces most of the longer lived lessons and decisions in the folder, but mostly because I haven't written something that does that automatically. Perhaps its real value is one line in its instructions: only write something down as a fact if it has come up three times. A single session is often wrong. Three separate sessions running into the same thing usually aren't. [OpenClaw](https://docs.openclaw.ai/concepts/dreaming) has a fuller version of the same idea, which it also calls dreaming, and it scores how often something comes up before it promotes it to long term memory.
-
-## A Predictable Starting Point in Every Repository
-
-The folder holds what I know. Each repository should hold what's true about its own code. So I swept every repository at work, about 75 of them, and rewrote each `README.md` and `AGENTS.md` to the same structure.
-
-- **`README.md`** opens with one line on what the service does, then explains how it works, mostly with diagrams.
-- **`AGENTS.md`** holds what an agent needs before it changes anything: the architecture, how to build and test, conventions, gotchas, and where to look. `CLAUDE.md` is a symlink to it, so every tool reads the same file.
-- **Diagrams over prose,** in standard notations: a **C4** diagram for what the service is made of and what it depends on, and **Mermaid** sequence and state diagrams for the flows that are hard to follow from the code.
-- **Leave out anything that goes stale,** like file trees, lists of endpoints and tables of environment variables. An agent can read those straight from the code.
-
-Now when an agent starts work in any repository, it knows where to look first, and what it finds is laid out the same way every time.
+The setup took an afternoon. Learning what to put in it took months, and that's the part worth writing about.
 
 # Two Rules I Got Wrong
 
-Because the folder is boring, the hard part is what goes in it. Two examples taught me the most.
+## Write Down How to Find a Fact, Not the Fact
 
-## The Instructions File Was the Bug
+It's well known that an out of date instructions file is worse than none, because agents trust it. I'd seen it happen. A page lost the person's place after signing in because the project's instructions file said it had to navigate to a new URL. That wasn't true, but the code followed the file faithfully.
 
-I tracked down a bug where a page did a full navigation after signing in, and lost the person's place. The fix was easy. The cause was more interesting. The project's instructions file said, in plain words, that after signing in the page had to navigate to a new URL. That wasn't true, but whoever wrote the code had followed it faithfully.
+What I didn't expect was how hard it is to keep even one line true. My own instructions file said which time zone the log timestamps were in. Four days later my laptop was in a different time zone, and the line was wrong. I corrected it to name the boundary. That was wrong too, and so were the next three attempts. The version that finally stuck doesn't name a time zone at all. It tells the agent to run `date` and find out.
 
-If an instructions file is **missing** something, an agent falls back to reading the code, which is the truth. If it says something **wrong**, the agent trusts it, because saving that effort is the whole reason the file exists. A wrong line is worse than no line.
+That's the rule I'd pass on. **A line that states a fact about the environment freezes it, so write down how to find the fact instead:** a command to run, a file to read, a query to check. The environment changes. The way to look it up rarely does.
 
-## The Rule That Was Followed Perfectly
+## Give Every "Don't" Rule a Floor
 
 I keep a file of open questions that only I can answer, and any session that has my attention is meant to raise one. After two sessions asked me the same question 17 minutes apart, I added a rule: don't ask again about an item that's waiting for a reply.
 
 Four days later every item in the file was waiting for a reply. Sessions read the file, applied the rule correctly, and raised nothing for two days, while one of the items had a deadline running. The duplicate question had cost me a few seconds. The silence cost two days.
 
-The test I use now for any "don't do X" rule is: **if an agent obeys this perfectly, every time, what does it end up doing?** If the answer is "nothing", the rule needs a floor. Here, the floor is to ask again once an item has waited a day.
+Most of what's written about agents and "don't" rules worries about the opposite problem: an agent that ignores the rule. This one obeyed it perfectly. So the test I use now for any "don't do X" rule is: **if an agent obeys this perfectly, every time, what does it end up doing?** If the answer is "nothing", the rule needs a floor. Here, the floor is to ask again once an item has waited a day.
+
+# A Small Map Over a Large Archive
+
+The common advice right now is that less is more. Big instruction files make agents worse and cost more. [Geoffrey Huntley](https://ghuntley.com/ralph) keeps his agent's notes brief and throws its plans away often. My folder looks like the opposite: about 650 files and nearly three million words, and it only grows.
+
+The difference is what gets loaded. Every session loads the instructions file, which works as a map. It holds the rules that apply everywhere, and links to about 180 notes by topic, so an agent about to touch, say, **Terraform** knows which notes to open first. Everything else stays on disk until an agent goes looking for it. Finding every note about advisory locks is one `grep`, and it takes about 15 milliseconds.
+
+I'll be honest that the map has grown. It's about 12,000 words, which is too long, and I'm still cutting it. But it's under half a percent of the folder, and the rest costs nothing until it's needed. A short lived loop like Huntley's should forget almost everything. Memory that has to last for months, across tools and models, has to keep it somewhere. The trick is keeping it out of the context window until it's asked for.
+
+Plain text search finds words, not meaning. A search for "deadlock" won't find a note that only says "the suite hung". Agents try a few words before they give up, and I write notes with the words I'd search for. If that ever stops being enough, I'll add better search on top and keep the files.
+
+# Every Repository on One Disk
+
+Early on I cloned every repository at work onto my laptop, close to a hundred of them, side by side in one folder. Instead of starting an agent inside the one repository I'm working in, I start it in my home folder, where it can see all of the code and the notes at once.
+
+That turned out to matter more than I expected. Most interesting questions cross a repository boundary: who calls this endpoint, which services still read this column, how another team already solved the same problem. With everything on disk, each of those is one `grep`, and the agent answers it the same way it searches the notes. Every repository also has an `AGENTS.md` in the same structure, so wherever the agent lands, it knows where to start.
+
+The catch is that a local copy goes stale. A hook checks whether a repository is behind before an agent reads it, and warns the agent if it is, so it doesn't plan against last month's code.
+
+# Three Mentions Before It's a Fact
+
+The daily log exists because a stop hook in **Claude Code** won't let a session finish until it has written to it. The logs roll up into weekly summaries, and the dream cycle reads them a few times a day, on a schedule and whenever I end the day by typing "sweet dreams ♥️". It's a slightly silly prompt, and I've grown quite attached to it.
+
+I'm honestly not sure how much value the dream cycle adds. It's what produces most of the longer lived lessons in the folder, but mostly because I haven't written anything else that does. I think its real value is one line in its instructions: **only write something down as a fact once it has come up three times.**
+
+A single session is often wrong. It misreads a log, trusts a stale line, or generalises from one case. Three separate sessions running into the same thing usually aren't. That one rule keeps a lot of confident nonsense out of the folder, and it's the difference between a memory and a pile of guesses. [OpenClaw](https://docs.openclaw.ai/concepts/dreaming) has a fuller version of the same idea, which it also calls dreaming, and it scores how often something comes up before it promotes it to long term memory.
 
 # What I'd Tell Someone Starting Out
 
-- **Start with a plain folder of Markdown.** You can make it clever later. You probably won't need to.
-- **Keep it where you can see it.** One folder that every tool reads beats a hidden memory in each tool.
+- **Don't spend long on the setup.** A folder of Markdown is enough. The hard part is what goes in it.
 - **Write down why, as well as what.** "Don't replace this constant" is a rule. "This constant exists because the table has hundreds of millions of rows" is context, and context generalises.
-- **Treat your instructions file like production code.** Review changes to it. Delete lines that are no longer true. A stale line is worse than a missing one.
-- **Ask what a rule does when it's obeyed perfectly.** If the answer is "nothing", give it a floor.
+- **Write down how to find a fact, not the fact.** Facts about the environment go stale. The way to check them doesn't.
+- **Give every "don't" rule a floor.** Ask what an agent does if it obeys the rule perfectly.
+- **Keep the map small and the archive searchable.** Load the rules every time, and search for everything else.
+- **Wait for the third mention.** One session's conclusion is a guess. Three is evidence.
 
 The work hasn't gone away. A lot of it has moved from writing code to writing down what the code can't tell you, and checking that what I wrote down is still true. That turns out to be most of the job of a senior engineer anyway. It's just a lot more obvious when your team doesn't remember yesterday.
 
@@ -145,5 +103,9 @@ The only recommendation I will make is to take the time to learn and understand 
 [AGENTS.md](https://agents.md/)
 
 [Just Use Postgres for Everything | Amazing CTO](https://www.amazingcto.com/postgres-for-everything/)
+
+[Markdown as agent memory | The New Stack](https://thenewstack.io/markdown-agent-memory-moat)
+
+[Ralph Wiggum as a "software engineer" | Geoffrey Huntley](https://ghuntley.com/ralph)
 
 [Dreaming | OpenClaw](https://docs.openclaw.ai/concepts/dreaming)
