@@ -43,7 +43,7 @@ Over a few months this grew to a couple of hundred lessons.
 
 # Why Boring Works
 
-When I think of boring software, I think of [Just Use Postgres for Everything](https://www.amazingcto.com/postgres-for-everything/). Use the one dependable tool you already have until it genuinely stops being enough, because every extra moving part is something else to run, monitor and understand. The same thinking applies here.
+When I think of boring software, I think of [Just Use Postgres for Everything](https://www.amazingcto.com/postgres-for-everything/). Use the one dependable tool you already have until it genuinely stops being enough, because every extra moving part is something else to run, monitor and understand. It's the same reasoning behind a decision record we wrote at work: use PostgreSQL for nearly everything, including full-text search, and accept that it isn't as good as a dedicated search engine. The same thinking applies here.
 
 It's tempting to reach for something cleverer: a database, embeddings, a retrieval service. I didn't, and I keep finding reasons to be glad.
 
@@ -74,6 +74,8 @@ $ grep -rli "advisory lock" --include='*.md' ~/notes
 ```
 
 Agents are already good at this. The coding agents I use find their way around a codebase with `grep` and file name patterns, and they use the same tools on the notes without being taught. Compare that with a vector database: something else to download, install, run, back up and keep in sync, before it has answered a single question. Here there's no index to rebuild when a file changes and nothing to drift out of sync. When a search misses something, I can run the same command myself and see why.
+
+Plain text search finds words, not meaning. A search for "deadlock" won't find a note that only says "the suite hung". In practice it matters less than I expected, because agents try a few different words before they give up, and I can make notes easier to find by writing them with the words I'd search for. If it ever stops being enough, I'd add better search on top of the files I already have, and keep the files.
 
 Because it's just files, everything else I already have works too. The folder is a **Git** repository, so I can see what changed and undo a bad change.
 
