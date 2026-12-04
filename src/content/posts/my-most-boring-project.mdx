@@ -3,7 +3,7 @@ title: "My Most Boring Project Is My Most Valuable"
 slug: "my-most-boring-project"
 date: "2026-11-14"
 hero: "/images/my-most-boring-project-hero.jpg"
-description: "_14th November 2026 · 9 minute read_"
+description: "_14th November 2026 · 10 minute read_"
 type: "post"
 ---
 
@@ -85,10 +85,20 @@ I'm honestly not sure how much value the dream cycle adds. It's what produces mo
 
 A single session is often wrong. It misreads a log, trusts a stale line, or generalises from one case. Three separate sessions running into the same thing usually aren't. That one rule keeps a lot of confident nonsense out of the folder, and it's the difference between a memory and a pile of guesses. [OpenClaw](https://docs.openclaw.ai/concepts/dreaming) has a fuller version of the same idea, which it also calls dreaming, and it scores how often something comes up before it promotes it to long term memory.
 
+# What the Next Model Won't Eat
+
+Stanislav Zmiev's [The Bitter Lesson Ate Your AI Factory](https://zmievsa.org/posts/the-bitter-lesson-ate-your-ai-factory/) argues that every workflow we wrap around a model is a bet on its weakness, and the next model makes it useless. I think he's right, and I think it splits this folder in two.
+
+The rules are scaffolding. Both rules I got wrong were attempts to steer behaviour, and a better model needs fewer of them. My map will keep shrinking, and if the dream cycle's lessons stop earning their place, it will go too.
+
+The facts aren't. No model can work out from the code that a constant is hardcoded because the table behind it has hundreds of millions of rows, or what I decided last week and why. Sutton's bitter lesson says general methods like search beat hand built knowledge. So I give the model more to search, not more rules: every repository on one disk, and a growing archive of what actually happened.
+
+If I had to keep one line from all of this: write down what the model can't know, not how it should think.
+
 # What I'd Tell Someone Starting Out
 
 - **Don't spend long on the setup.** A folder of Markdown is enough. The hard part is what goes in it.
-- **Write down why, as well as what.** "Don't replace this constant" is a rule. "This constant exists because the table has hundreds of millions of rows" is context, and context generalises.
+- **Write down what the model can't know, not how it should think.** "Don't replace this constant" is a rule, and the next model may not need it. "This constant exists because the table has hundreds of millions of rows" is a fact, and every model will.
 - **Write down how to find a fact, not the fact.** Facts about the environment go stale. The way to check them doesn't.
 - **Give every "don't" rule a floor.** Ask what an agent does if it obeys the rule perfectly.
 - **Keep the map small and the archive searchable.** Load the rules every time, and search for everything else.
@@ -107,5 +117,9 @@ The only recommendation I will make is to take the time to learn and understand 
 [Markdown as agent memory | The New Stack](https://thenewstack.io/markdown-agent-memory-moat)
 
 [Ralph Wiggum as a "software engineer" | Geoffrey Huntley](https://ghuntley.com/ralph)
+
+[The Bitter Lesson Ate Your AI Factory | Stanislav Zmiev](https://zmievsa.org/posts/the-bitter-lesson-ate-your-ai-factory/)
+
+[The Bitter Lesson | Rich Sutton](http://www.incompleteideas.net/IncIdeas/BitterLesson.html)
 
 [Dreaming | OpenClaw](https://docs.openclaw.ai/concepts/dreaming)
