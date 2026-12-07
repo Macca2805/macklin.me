@@ -1,0 +1,454 @@
+---
+title: "Connection Pool Traps in Go and Postgres"
+slug: "go-postgres-connection-pool-traps"
+date: "2026-12-07"
+hero: "/images/go-postgres-connection-pool-traps-hero.jpg"
+description: "_7th December 2026 · 12 minute read_"
+type: "post"
+---
+
+
+> A connection pool is one of those things you set up once and then forget about. This post walks through two cases from work where the pool was the problem: a test suite that hung because code took a second connection while it still held the first, and a service that ran **database/sql** on top of **pgxpool** and spent more time waiting for connections than running queries. Both are reproduced against a real **PostgreSQL** database, with the numbers.
+
+# Context
+
+Most of the **Go** services I work on talk to **PostgreSQL** through [pgx](https://github.com/jackc/pgx), and most of them never set a pool size. The default is fine until it isn't, and when it isn't, the symptoms rarely point at the pool. In the first case below the symptom was CI failing at random. In the second it was a slow endpoint where every query was fast.
+
+Do I understand every knob on a connection pool? Hard no. Both of these cost me a fair amount of time, so I rebuilt each one from scratch to check what was really going on.
+
+## Building Blocks
+
+- **Go** 1.26.4
+- **pgx** v5.13.0 (`pgxpool` and `stdlib`)
+- **PostgreSQL** 17.12, in the `postgres:17` **Docker** image, with the default `max_connections` of 100
+- **gotestsum** v1.13.0
+- A laptop with 18 CPU cores. That number matters, as you'll see.
+
+# Case 1: A Second Connection While Holding the First
+
+The shape of the code at work was simple. A save function opens a transaction, writes some rows, then runs a hook before it commits. The hook needed to update a second table, and it did that by opening **its own** transaction on the same pool.
+
+In CI it caused failures in tests that had nothing to do with it, and a different set of tests failed on every run.
+
+Let's rebuild it. Here is the save, with an orders table and a totals table.
+
+```go
+func saveOrder(ctx context.Context, id int) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, "insert into orders (id) select $1 from pg_sleep(0.02)", id); err != nil {
+		return err
+	}
+	if err := updateTotals(ctx, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func updateTotals(ctx context.Context, id int) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, "insert into order_totals (id, total) values ($1, 1)", id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+```
+
+The `pg_sleep(0.02)` stands in for a write that takes 20 ms. Without it the first transaction finishes so quickly that a 64-test run rarely lines up badly enough to hang.
+
+The test runs 64 saves in parallel, and the pool is created with `pgxpool.New` and no settings.
+
+```go
+func TestSaveOrder(t *testing.T) {
+	for i := range 64 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			if err := saveOrder(context.Background(), i); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+```
+
+```bash
+$ go test ./nested -count=1 -timeout 15s
+GOMAXPROCS=18 MaxConns=18
+after 3s: total=18 acquired=18 idle=0 acquires=19
+panic: test timed out after 15s
+	running tests:
+		TestSaveOrder/0 (15s)
+		TestSaveOrder/10 (15s)
+		TestSaveOrder/12 (15s)
+		...
+		TestSaveOrder/9 (15s)
+```
+
+Eighteen tests are running and none of them will ever finish. The `after 3s` line is `pool.Stat()`: all 18 connections are acquired, none are idle, and no new acquire has succeeded since the first round. It hung the same way on all three runs.
+
+The goroutine dump that comes with the timeout shows 18 copies of the same stack, each one waiting for a second connection.
+
+```
+goroutine 4 [select]:
+golang.org/x/sync/semaphore.(*Weighted).Acquire(...)
+github.com/jackc/puddle/v2.(*Pool[...]).acquire(...)
+github.com/jackc/puddle/v2.(*Pool[...]).Acquire(...)
+github.com/jackc/pgx/v5/pgxpool.(*Pool).Acquire(...)
+github.com/jackc/pgx/v5/pgxpool.(*Pool).BeginTx(...)
+github.com/jackc/pgx/v5/pgxpool.(*Pool).Begin(...)
+example.com/pooltraps/nested.updateTotals(...)
+	nested_test.go:59
+example.com/pooltraps/nested.saveOrder(...)
+	nested_test.go:52
+```
+
+## Why Exactly 18?
+
+Two defaults happen to be the same number.
+
+- **pgxpool** sets `MaxConns` to the greater of 4 and `runtime.NumCPU()` when you don't set it. On this laptop that's 18.
+- `go test -parallel` defaults to `GOMAXPROCS`, which is also 18 here.
+
+So the test runs 18 saves at once. Each one takes a connection for its outer transaction, and that uses the whole pool. Then each one asks for a second connection, and the only way to get one is for another save to finish, which it can't, because it's waiting too.
+
+A pool of two is enough to see the whole thing.
+
+```mermaid
+sequenceDiagram
+    participant A as Save A
+    participant P as Pool (2 connections)
+    participant B as Save B
+    A->>P: Begin (outer)
+    P-->>A: connection 1
+    B->>P: Begin (outer)
+    P-->>B: connection 2
+    A->>P: Begin (updateTotals)
+    Note over A,P: waits for a free connection
+    B->>P: Begin (updateTotals)
+    Note over B,P: waits for a free connection
+    Note over A,B: neither will ever release
+```
+
+Changing `-parallel` by one shows how sharp the edge is.
+
+```bash
+$ go test ./nested -count=1 -timeout 15s -parallel 17
+ok  	example.com/pooltraps/nested	0.344s
+$ go test ./nested -count=1 -timeout 15s -parallel 18
+FAIL	example.com/pooltraps/nested	15.236s
+```
+
+With 17 saves and 18 connections, one save can always get its second connection, finish, and free up two.
+
+> ℹ️ From **Go** 1.25 (for modules that declare `go 1.25` or later), on Linux, the default `GOMAXPROCS` also follows a container's CPU limit, and `runtime.NumCPU()` does not. In a container with a CPU limit the pool can end up bigger than `-parallel`, which hides this. On a laptop or a CI runner with no limit, the two numbers match.
+
+## Why Doesn't Postgres Notice?
+
+**PostgreSQL** has a deadlock detector, so it's fair to ask why it stays quiet. Here is what it sees while the test hangs.
+
+```bash
+$ docker exec pooltraps-pg psql -U postgres -c "select state, wait_event_type, count(*) from pg_stat_activity where backend_type='client backend' and pid<>pg_backend_pid() group by 1,2"
+        state        | wait_event_type | count
+---------------------+-----------------+-------
+ idle in transaction | Client          |    18
+(1 row)
+```
+
+Every session is idle, waiting for the client to send the next statement. No session is waiting on a lock, so there is nothing to detect. The wait is inside the **Go** process, in the pool's semaphore. At work the stuck tests eventually hit a timeout and failed, which is where the next problem started.
+
+## Fix 1: Pass the Transaction Down
+
+The fix that actually removes the problem is to do the hook's work on the transaction the caller already has.
+
+```go
+func updateTotals(ctx context.Context, tx pgx.Tx, id int) error {
+	_, err := tx.Exec(ctx, "insert into order_totals (id, total) values ($1, 1)", id)
+	return err
+}
+```
+
+```bash
+$ go test ./fixed -count=1 -parallel 64
+ok  	example.com/pooltraps/fixed	0.321s
+```
+
+Each save now uses exactly one connection, so the number of saves in flight no longer matters. Taking a `pgx.Tx` rather than a small interface with `Exec` on it is on purpose: `*pgxpool.Pool` also has an `Exec` method, so an interface would happily accept the pool and let the bug back in. Passing a `*pgxpool.Pool` where a `pgx.Tx` is expected won't compile.
+
+There's a bonus too. Before, the totals row committed in its own transaction. If the outer transaction then failed, the totals were saved and the order wasn't. Now they commit or roll back together, which is what a "before commit" hook should mean.
+
+## Fix 2: Give Acquire a Deadline
+
+Even with the code fixed, I'd rather a pool problem failed loudly than hung. A deadline on the acquire does that.
+
+```go
+acquireCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+defer cancel()
+conn, err := pool.Acquire(acquireCtx)
+if err != nil {
+	return fmt.Errorf("acquire for totals: %w", err)
+}
+defer conn.Release()
+```
+
+Running the original nested version with this change:
+
+```bash
+$ go test ./deadline -count=1 -timeout 30s
+--- FAIL: TestSaveOrder (0.00s)
+    --- FAIL: TestSaveOrder/0 (2.02s)
+        deadline_test.go:84: acquire for totals: context deadline exceeded
+    --- FAIL: TestSaveOrder/57 (2.02s)
+        deadline_test.go:84: acquire for totals: context deadline exceeded
+...
+FAIL	example.com/pooltraps/deadline	6.325s
+```
+
+29 of the 64 tests failed, in about 6 seconds, and every failure says which acquire it was. That's not a fix, the bug is still there. But it's a much better failure than a 10 minute hang with no message.
+
+## Fix 3: Size the Pool, But Don't Rely On It
+
+A pool with more connections than saves in flight can't deadlock this way, as `-parallel 17` showed, and we did pin `pool_max_conns` in the config so the size stops depending on the machine. But this only moves the edge. In a test, concurrency is capped by a flag. In a service, it's however many requests arrive at once.
+
+# The Amplifier: os.Exit in a Test Helper
+
+The nested acquire was one bug. What made it so hard to find was a test helper. When a setup step failed, the helper logged the error with **zerolog**'s `Fatal()`.
+
+`Fatal()` in **zerolog**, like `log.Fatal` in the standard library, calls `os.Exit(1)`. That ends the whole test binary at once, including every parallel test that happens to be running at that moment.
+
+Here is a small version with eight parallel tests, where test 3 fails straight away and the rest take 100 ms.
+
+```go
+func givenOrder(id int) {
+	if err := createOrder(id); err != nil {
+		log.Fatalf("given order %d: %v", id, err)
+	}
+}
+```
+
+[Run in Go Playground ↗](https://go.dev/play/p/VlscSCIF6HB)
+
+```bash
+$ gotestsum --format testname -- -count=1 ./exitfatal
+...
+=== Failed
+=== FAIL: exitfatal TestOrders/3 (unknown)
+
+=== FAIL: exitfatal TestOrders/4 (unknown)
+...
+=== FAIL: exitfatal TestOrders/5 (unknown)
+2026/12/07 21:28:50 given order 3: timeout: context deadline exceeded
+
+=== FAIL: exitfatal TestOrders/6 (unknown)
+
+=== FAIL: exitfatal TestOrders (unknown)
+2026/12/07 21:28:50 given order 3: timeout: context deadline exceeded
+
+=== FAIL: exitfatal TestOrders/2 (unknown)
+
+DONE 9 tests, 9 failures in 0.377s
+```
+
+One real failure, nine reported. None of them has a duration, and the only error message is attached to `TestOrders/5`, which did nothing wrong. Run it again and the message lands on a different test. Plain `go test` is not much better: it prints the log line, `exit status 1` and `FAIL` for the package, with no test named.
+
+The same helper with `t.Fatalf`:
+
+```go
+func givenOrder(t testing.TB, id int) {
+	t.Helper()
+	if err := createOrder(id); err != nil {
+		t.Fatalf("given order %d: %v", id, err)
+	}
+}
+```
+
+[Run in Go Playground ↗](https://go.dev/play/p/5-kl_7oNmbA)
+
+```bash
+$ gotestsum --format testname -- -count=1 ./tfatal
+...
+=== Failed
+=== FAIL: tfatal TestOrders/3 (0.00s)
+    orders_test.go:29: given order 3: timeout: context deadline exceeded
+
+=== FAIL: tfatal TestOrders (0.00s)
+
+DONE 9 tests, 2 failures in 0.515s
+```
+
+`t.Fatalf` stops only the goroutine of the test that called it (it uses `runtime.Goexit`), so the other seven pass and the failure points at the right test.
+
+At work, three runs of the full suite on the main branch reported 88, 45 and 62 failures. Every one of them came from the one nested acquire, and 108 of the 195 had no output at all. After both fixes, the same suite had no unattributed failures, and it surfaced two older, unrelated flakes that had been hiding in the noise.
+
+> ℹ️ If your test helpers live in a package that production code also imports, taking a `testing.TB` links the `testing` package into your binary. A small interface with just `Helper()` and `Fatalf(...)` avoids that, and `*testing.T` satisfies it.
+
+# Case 2: Two Pools Stacked on Top of Each Other
+
+The second case was a service that used **database/sql**, but with **pgxpool** underneath it.
+
+```go
+pool, _ := pgxpool.New(ctx, dsn)
+db := sql.OpenDB(stdlib.GetPoolConnector(pool))
+```
+
+Neither pool had any settings. Under load, a trace showed **43** pool acquires per request, an acquire time of 18 ms at p50 and **1.3 seconds** at p95, and a query time of 1.6 ms at p50. Waiting for a connection cost far more than using it.
+
+## How the Stack Works
+
+With `GetPoolConnector`, every time **database/sql** wants a new connection it calls `pool.Acquire`, and every time it closes one it calls `Release`. That's two pools with two sets of limits.
+
+- **pgxpool**: `MaxConns` defaults to the greater of 4 and the CPU count. The service ran on 4 core nodes, so 4.
+- **database/sql**: `MaxOpenConns` defaults to unlimited, and `MaxIdleConns` defaults to 2.
+
+So **database/sql** thinks it can open as many connections as it likes, and keeps up to 2 spare. Anything above 2 goes back to **pgxpool** when it's done, and gets acquired again for the next query.
+
+## The Benchmark
+
+To measure it I wrote a small program that does what the endpoint did: each request fans out to 8 goroutines, and each goroutine runs 6 queries of about 1 ms. Four requests run at once, 400 requests in total, with `MaxConns` set to 4 to match the 4 core nodes. A `pgxpool.AcquireTracer` records how long every acquire takes, and `pool.Stat().AcquireCount()` counts them.
+
+With the defaults:
+
+```
+GetPoolConnector, database/sql defaults, MaxConns=4
+queries per request:   48
+acquires per request:  6.1
+acquire wait p50/p95:  49.366ms / 58.547ms
+query only p50/p95:    947µs / 1.142ms
+call time p50/p95:     986µs / 52.052ms
+request p50/p95:       61ms / 70ms
+sql.DB WaitCount:      0
+sql.DB MaxIdleClosed:  2442
+pgx exhausted while sql.DB held idle conns: 79% of samples, avg 1.2 idle
+throughput:            65 req/s
+```
+
+A few things stand out.
+
+- **`sql.DB WaitCount` is 0.** As far as **database/sql** knows, nobody ever waited. It has no limit of its own, so the waiting happens inside `Connect`, in **pgxpool**, where `db.Stats()` can't see it. A dashboard built on `db.Stats()` would show no contention at all.
+- **The p50 looks fine and the p95 doesn't.** A call that finds one of the 2 idle connections takes about 1 ms. A call that has to go to **pgxpool** waits about 50 ms.
+- **Connections sit idle while goroutines wait.** I sampled both pools every millisecond. In 79% of samples, every **pgxpool** connection was checked out while **database/sql** held at least one of them idle. A goroutine already waiting in `pool.Acquire` can't use a connection sitting in the other pool.
+
+## Fix 1: Make database/sql Own the Connections
+
+Setting **database/sql**'s limits to match the pool means it acquires each connection once and keeps it.
+
+```go
+db := sql.OpenDB(stdlib.GetPoolConnector(pool))
+db.SetMaxOpenConns(int(pool.Config().MaxConns))
+db.SetMaxIdleConns(int(pool.Config().MaxConns))
+```
+
+```
+GetPoolConnector, MaxOpenConns = MaxIdleConns = MaxConns, MaxConns=4
+queries per request:   48
+acquires per request:  0.0
+acquire wait p50/p95:  3.663ms / 3.663ms
+query only p50/p95:    955µs / 1.135ms
+call time p50/p95:     4.126ms / 15.051ms
+request p50/p95:       46ms / 62ms
+sql.DB WaitCount:      19191
+sql.DB MaxIdleClosed:  0
+throughput:            85 req/s
+```
+
+Acquires drop to zero after warm up, and throughput goes from 65 to 85 requests a second. More useful, the waiting is now in **database/sql**'s own queue, so `WaitCount` shows it.
+
+**pgx** also has `stdlib.OpenDBFromPool`, which goes the other way: it sets `MaxIdleConns` to 0 on purpose, so **database/sql** never holds a connection that someone using the pool directly might need. Every query acquires and releases, and the limit lives in one place.
+
+## Fix 2: Size the Pool
+
+Here is every setup, at 4 and at 32 connections. Each number is the median of three runs.
+
+| Setup | MaxConns | Acquires / request | Acquire wait p95 | Request p95 | Throughput |
+|---|---|---|---|---|---|
+| `GetPoolConnector`, defaults | 4 | 6.1 | 57 ms | 69 ms | 66 req/s |
+| `GetPoolConnector`, matched limits | 4 | 0 | n/a | 61 ms | 84 req/s |
+| `OpenDBFromPool` | 4 | 48 | 7.4 ms | 52 ms | 88 req/s |
+| **pgxpool** directly | 4 | 48 | 9.4 ms | 61 ms | 69 req/s |
+| `GetPoolConnector`, defaults | 32 | 6.3 | 2 µs | 19 ms | 264 req/s |
+| `GetPoolConnector`, matched limits | 32 | 0.1 | 13.7 ms | 18 ms | 278 req/s |
+| `OpenDBFromPool` | 32 | 48 | 1 µs | 19 ms | 267 req/s |
+| **pgxpool** directly | 32 | 48 | 83 µs | 18 ms | 273 req/s |
+
+At 4 connections the setup makes some difference, and the defaults have by far the longest acquire wait. (I don't have a good explanation for why `OpenDBFromPool` beat **pgxpool** directly at 4, since both acquire once per query. Treat differences of 10 to 20% at that size as noise until you've measured your own workload.) At 32, all four are the same within noise, and every one gets about three times the throughput of the best result at 4. (The 13.7 ms in the matched row at 32 is not contention. In a check run, all 31 acquires in that setup opened a brand new connection, and that's what the time is.)
+
+The other thing this table shows is that 48 acquires per request is completely normal: using **pgxpool** directly acquires once per query. A high acquire count was the first thing I looked at, and it was the wrong number. The number that matters is the **wait**.
+
+## Raising the Ceiling Broke the Tests
+
+My first change set the pool to 32 connections by default in code. The service was fine. The test suite was not:
+
+```
+remaining connection slots are reserved for roles with the SUPERUSER attribute (SQLSTATE 53300)
+```
+
+The integration tests build a new pool per test, 13 of them in one package. A pool sized for a whole production process, times 13, is more than the 100 connections the test database allows. Here's that reproduced, 13 pools each running 32 queries at once, as a normal role:
+
+```bash
+$ ./manypools.bin -pools 13 -max-conns 4
+pools=13 MaxConns=4 idle=0 -> server connections still open: 52
+$ ./manypools.bin -pools 13 -max-conns 32
+pools=13 MaxConns=32 idle=0 -> server connections still open: 97
+  87 x failed to connect to `user=app database=postgres`:
+	[::1]:55491 (localhost): server error: FATAL: remaining connection slots are reserved for roles with the SUPERUSER attribute (SQLSTATE 53300)
+	...
+```
+
+319 of the 416 queries failed. My first guess was that raising `MaxIdleConns` was to blame, since that's what tells **database/sql** to keep connections. Measuring it says otherwise:
+
+```bash
+$ ./manypools.bin -pools 3 -max-conns 32
+pools=3 MaxConns=32 idle=0 -> server connections still open: 96
+$ ./manypools.bin -pools 3 -max-conns 32 -idle 32
+pools=3 MaxConns=32 idle=32 -> server connections still open: 96
+```
+
+Same number either way. When **database/sql** lets a connection go, **pgxpool** keeps it open as idle, for up to about 30 minutes by default (`MaxConnIdleTime`). So each pool holds up to its `MaxConns` open on the server, whatever **database/sql** is set to. What counts is the ceiling times the number of pools.
+
+The fix was to make the size opt-in. The service reads it from an environment variable that both deployed environments set. When it isn't set, the pool keeps the driver defaults, which is what the tests and the command line tools want. A value that is set but can't be parsed stops the service at startup, rather than quietly running on the defaults again.
+
+# What I Check Now
+
+When a **Go** service talks to **Postgres**, these are the questions I ask now.
+
+- **Can this code path hold one connection and ask for another?** Hooks, callbacks and "after save" handlers are the usual places. If the work belongs to the caller's transaction, pass the transaction.
+- **Is the pool size written down?** If not, it depends on the machine, and `go test -parallel` probably matches it exactly.
+- **Do test helpers call `log.Fatal` or a logger's `Fatal()`?** In a parallel test, that turns one failure into every test in flight.
+- **Is there more than one pool?** If **database/sql** sits on **pgxpool**, pick one place for the limits, and measure acquire wait in the layer that actually waits.
+- **What is the ceiling times the number of pools?** In tests that build a pool per test, that number gets big quickly.
+
+The thing I keep relearning is that a pool's defaults are chosen for a single, ordinary process. Tests, nested calls and stacked pools are all ways of not being that process.
+
+# References
+
+[pgxpool Config | pgx Documentation](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool#Config)
+
+[pgxpool AcquireTracer | pgx Documentation](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool#AcquireTracer)
+
+[stdlib GetPoolConnector and OpenDBFromPool | pgx Documentation](https://pkg.go.dev/github.com/jackc/pgx/v5/stdlib#OpenDBFromPool)
+
+[DB.SetMaxIdleConns | Go Documentation](https://pkg.go.dev/database/sql#DB.SetMaxIdleConns)
+
+[DBStats | Go Documentation](https://pkg.go.dev/database/sql#DBStats)
+
+[go test flags: -parallel | Go Documentation](https://pkg.go.dev/cmd/go#hdr-Testing_flags)
+
+[runtime.GOMAXPROCS | Go Documentation](https://pkg.go.dev/runtime#GOMAXPROCS)
+
+[T.FailNow | Go Documentation](https://pkg.go.dev/testing#T.FailNow)
+
+[log.Fatal | Go Documentation](https://pkg.go.dev/log#Fatal)
+
+[Logger.Fatal | zerolog Documentation](https://pkg.go.dev/github.com/rs/zerolog#Logger.Fatal)
+
+[pg_stat_activity | PostgreSQL Documentation](https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-ACTIVITY-VIEW)
+
+[Connection Settings: max_connections | PostgreSQL Documentation](https://www.postgresql.org/docs/current/runtime-config-connection.html#GUC-MAX-CONNECTIONS)
