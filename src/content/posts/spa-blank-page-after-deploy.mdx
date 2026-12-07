@@ -1,0 +1,449 @@
+---
+title: "Why a Single-Page App Goes Blank After a Deploy"
+slug: "spa-blank-page-after-deploy"
+date: "2026-12-07"
+hero: "/images/spa-blank-page-after-deploy-hero.jpg"
+description: "_7th December 2026 · 12 minute read_"
+type: "post"
+---
+
+
+> A single-page app can show a blank page to people who had it open, or had it cached, when you deploy a new version. The deploy deletes the old build's JavaScript files, the server answers the request for a missing file with `index.html` and a `200`, and the browser refuses to run HTML as a script. This post reproduces it locally with **Vite**, **nginx** and a headless browser, then fixes it one piece at a time.
+
+# Context
+
+At work we had a report that a web app "sometimes loads as a blank page". It was not every time, it was not every person, and when I opened it, it worked. That is the worst kind of bug report, because by the time you look, it has fixed itself.
+
+The app is a normal **React** single-page app (SPA) built with **Vite**. The files sit in an **S3** bucket behind **CloudFront**. Deploys were done by **Terraform**, which managed every file in the build output as its own resource.
+
+That last detail is the cause. Terraform did exactly what it was told: the new build had new file names, so it created the new files and deleted the old ones. A browser that still had the old page open asked for an old file, got something that was not JavaScript, and stopped.
+
+I couldn't run **CloudFront** on my laptop, so I rebuilt the same shape locally with **nginx**. Everything below is real output from those runs.
+
+## Building Blocks
+
+- **Vite** 8.4.1 (vanilla JavaScript, no framework), **Node.js** 26.4
+- **nginx** 1.29.8 (`nginx:1.29-alpine`) in **Docker** 29.4
+- **Playwright** 1.65.2 driving headless **Chromium** 159 and **Firefox** 159
+
+# The App
+
+The app has two pages. The home page is in the main bundle. The reports page is loaded on demand with a dynamic `import()`, which is how most SPAs split their code by route.
+
+```js
+const app = document.querySelector('#app')
+
+async function render(path) {
+  if (path === '/reports') {
+    const { renderReports } = await import('./reports.js')
+    app.innerHTML = renderReports()
+  } else {
+    app.innerHTML = `<h1>Home (build ${__BUILD__})</h1><a href="/reports" id="go">Reports</a>`
+  }
+}
+
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a')
+  if (!a) return
+  e.preventDefault()
+  history.pushState({}, '', a.getAttribute('href'))
+  render(location.pathname)
+})
+
+render(location.pathname)
+```
+
+`__BUILD__` is set with Vite's `define` option, so each build prints its own number. Let's build it twice.
+
+```
+$ BUILD=1 npx vite build --outDir ../build1
+../build1/index.html                  0.20 kB │ gzip: 0.17 kB
+../build1/assets/reports-C7ncOHPn.js  0.07 kB │ gzip: 0.08 kB
+../build1/assets/index-CdVMEYuR.js    2.85 kB │ gzip: 1.35 kB
+
+$ BUILD=2 npx vite build --outDir ../build2
+../build2/index.html                  0.20 kB │ gzip: 0.17 kB
+../build2/assets/reports-DuBbVaDK.js  0.07 kB │ gzip: 0.08 kB
+../build2/assets/index-BMTyv81O.js    2.85 kB │ gzip: 1.35 kB
+```
+
+Every file in `assets/` has a hash of its content in the name. Change one character and the name changes. `index.html` is the only file whose name stays the same, and it is the file that says which hashed files to load:
+
+```html
+<script type="module" crossorigin src="/assets/index-CdVMEYuR.js"></script>
+```
+
+# The Server
+
+This is the **nginx** config most SPA guides give you. Any path that is not a file gets `index.html`, so a deep link like `/reports` works. I also added `X-Content-Type-Options: nosniff`, because our real setup sent it and I suspected it at first.
+
+```nginx
+server {
+  listen 80;
+  root /usr/share/nginx/html;
+  add_header X-Content-Type-Options nosniff always;
+
+  location / {
+    try_files $uri /index.html;
+  }
+}
+```
+
+A "deploy" is a small script that empties the web root and copies a build in. That is what our Terraform setup did, in effect: the old files are gone the moment the new ones arrive.
+
+```sh
+find site -mindepth 1 -delete
+cp -R "$1"/. site/
+```
+
+# Reproducing It
+
+## A tab that was open during the deploy
+
+The **Playwright** script opens the home page on build 1, deploys build 2, then clicks the link to the reports page.
+
+```
+$ node open-tab.mjs
+[response] 200 application/javascript /assets/index-CdVMEYuR.js
+before deploy: Home (build 1)
+--- deployed build 2 ---
+[response] 200 text/html /assets/reports-C7ncOHPn.js
+[console.error] Failed to load module script: Expected a JavaScript-or-Wasm module script but the server responded with a MIME type of "text/html". Strict MIME type checking is enforced for module scripts per HTML spec.
+[pageerror] Failed to fetch dynamically imported module: http://localhost:8088/assets/reports-C7ncOHPn.js
+after click, url: /reports
+after click, h1: Home (build 1)
+```
+
+The tab is still running build 1's code, so it asks for build 1's reports chunk. That file is gone. `try_files` doesn't find it and falls back to `index.html`, and **nginx** sends that back with a `200`:
+
+```
+$ curl -sI http://localhost:8088/assets/reports-C7ncOHPn.js
+HTTP/1.1 200 OK
+Server: nginx/1.29.8
+Content-Type: text/html
+Content-Length: 200
+X-Content-Type-Options: nosniff
+
+$ curl -s http://localhost:8088/assets/reports-C7ncOHPn.js | head -2
+<!doctype html>
+<html><head><meta charset="utf-8"><title>SPA demo</title>  <script type="module" crossorigin src="/assets/index-BMTyv81O.js"></script>
+```
+
+The URL bar says `/reports` but the page still shows the home page. In a real app with a router and a loading spinner, this is the spinner that never goes away.
+
+**Firefox** words it differently, which is useful to know when you search your error tracker:
+
+```
+[console.error] Loading module from “http://localhost:8088/assets/reports-C7ncOHPn.js” was blocked because of a disallowed MIME type (“text/html”).
+[pageerror] error loading dynamically imported module: http://localhost:8088/assets/reports-C7ncOHPn.js
+```
+
+## A cached `index.html`
+
+The second way in is worse, because it takes out the whole page, not one route.
+
+Our `index.html` was served with no `Cache-Control` header. When a response has no freshness information, a browser is allowed to guess one. [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111#section-4.2.2) says a typical guess is 10% of the time since `Last-Modified`. So an `index.html` last changed 10 days ago can be reused for about a day without asking the server.
+
+To show it, I set the file's modified time to 10 days ago, visited the home page, deployed build 2, and visited again in the same browser:
+
+```
+$ node heuristic-cache.mjs
+first visit: Home (build 1)
+--- deployed build 2 ---
+[console.error] Failed to load module script: Expected a JavaScript-or-Wasm module script but the server responded with a MIME type of "text/html". Strict MIME type checking is enforced for module scripts per HTML spec.
+second visit body: ""
+```
+
+And the **nginx** access log for that run:
+
+```
+"GET / 200 200
+"GET /assets/index-CdVMEYuR.js 200 2854
+"GET /assets/index-CdVMEYuR.js 200 200
+```
+
+There is only one `GET /`. The second visit took `index.html` from the browser's cache without asking, so it pointed at build 1's entry script. That came back as 200 bytes of HTML instead of 2854 bytes of JavaScript. Nothing ran, and the body is empty. That is the blank page.
+
+> ℹ️ The modified time matters here. A deploy writes a fresh `Last-Modified`, so the guessed lifetime starts small. It grows the longer you go without deploying, which is why this showed up for people after a quiet week and not during a busy one.
+
+Here's the open-tab case as a sequence:
+
+```mermaid
+sequenceDiagram
+    participant B as Browser (build 1 loaded)
+    participant S as Server
+    Note over S: Deploy: build 1 files deleted, build 2 copied in
+    B->>S: GET /assets/reports-C7ncOHPn.js
+    S-->>B: 200 text/html (index.html, the fallback)
+    Note over B: Module script with a text/html type: refused
+    Note over B: import() rejects, the route never renders
+```
+
+# Was It `nosniff`?
+
+This is where I was wrong at first. My first write-up said the browser refused the file *because of* `nosniff`. That is true for classic scripts, but these are module scripts, and module scripts are checked strictly whatever the headers say. I ran the same two scripts against a second **nginx** with the `nosniff` line removed, and got the same errors, word for word.
+
+The header only changes things for a classic `<script src>` (no `type="module"`). I added one to the page by hand on both servers. Port 8088 sends `nosniff`, port 8089 does not:
+
+```
+http://localhost:8088
+  [console.error] Refused to execute script from 'http://localhost:8088/assets/legacy-gone.js' because its MIME type ('text/html') is not executable, and strict MIME type checking is enabled.
+http://localhost:8089
+  [pageerror] Unexpected token '<'
+```
+
+Without `nosniff`, the browser tries to run the HTML as JavaScript and fails on the first `<`. Either way, nothing runs. So keep `nosniff`. It is a good header and it was not the cause.
+
+# Why Is the Server Returning 200?
+
+The `try_files $uri /index.html` line does two jobs. It serves `index.html` for page URLs like `/reports`, which is what we want. It also serves `index.html` for a missing `.js` file, which we never want. The browser can't tell the difference from the status code.
+
+On **CloudFront** with an **S3** origin, the usual setup does the same thing in a less obvious way. The usual origin access control bucket policy lets CloudFront read objects but not list the bucket, and [S3 returns `403 Access Denied`, not `404`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), when an object doesn't exist and the caller has no `s3:ListBucket` permission. So the common SPA recipe adds a custom error response: 403 (and 404) → `/index.html`, response code 200.
+
+That rule is set on the whole distribution. In the CloudFront API, `CustomErrorResponses` is a field of [`DistributionConfig`](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_DistributionConfig.html), and a [`CacheBehavior`](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_CacheBehavior.html) has no such field. So you can't add an `/assets/*` behaviour that opts out of it. Every missing file in the distribution, under any path, becomes `index.html` with a `200`.
+
+> ❗ **Warning:** A 403 for a missing asset is not a permissions problem. It's S3 telling you "not found" without saying whether the object exists. If your error mapping is the only thing turning it into a page, it will also hide every real missing file.
+
+# The Fix
+
+There are four parts. Each one closes a different gap, so I'll go through them in order.
+
+## 1. Keep the previous builds' files
+
+This is the part that actually fixes the blank page. If build 1's files are still there after build 2 is deployed, an open tab can still load them.
+
+The deploy script below adds the new build, records which files it uses, and deletes only the files that none of the last `KEEP` builds use:
+
+```sh
+#!/bin/sh
+# usage: deploy-keep.sh <build dir>
+set -e
+cd "$(dirname "$0")"
+KEEP=${KEEP:-2}
+mkdir -p site/assets releases
+
+# 1. New hashed files first. Their names are unique, so nothing live is overwritten.
+cp -R "$1"/assets/. site/assets/
+
+# 2. Record which files this build uses.
+last=$(ls releases | sort | tail -n 1 | cut -c1-4 | sed 's/^0*//')
+(cd "$1" && find assets -type f) > "releases/$(printf %04d $((${last:-0} + 1)))-$(basename "$1").txt"
+
+# 3. index.html last, with an atomic rename.
+cp "$1"/index.html site/.index.html.new && mv site/.index.html.new site/index.html
+
+# 4. Delete files that none of the last $KEEP builds use.
+ls releases | sort -r | head -n "$KEEP" | sed 's|^|releases/|' | xargs cat | sort -u > .keep
+(cd site && find assets -type f) | sort | comm -23 - .keep | while read -r f; do
+  echo "deleted site/$f"; rm "site/$f"
+done
+ls releases | sort -r | tail -n +"$((KEEP + 1))" | while read -r r; do rm "releases/$r"; done
+rm .keep
+```
+
+The order matters. The assets go up first and `index.html` goes up last, so there is never a moment where `index.html` points at a file that isn't there yet.
+
+Three builds with `KEEP=2`:
+
+```
+== deploy build1
+== deploy build2
+== deploy build3
+deleted site/assets/index-CdVMEYuR.js
+deleted site/assets/reports-C7ncOHPn.js
+```
+
+Build 1's files survive the deploy of build 2, and are deleted when build 3 arrives. The open-tab test now passes:
+
+```
+[response] 200 application/javascript /assets/index-CdVMEYuR.js
+before deploy: Home (build 1)
+--- deployed build 2 ---
+[response] 200 application/javascript /assets/reports-C7ncOHPn.js
+after click, url: /reports
+after click, h1: Reports (build 1)
+```
+
+Note the last line. The tab rendered build 1's reports page while build 2 is live. That is usually fine, but it means old code is now talking to your new API. If you make a breaking API change, keeping old assets doesn't protect you from that.
+
+How many builds to keep depends on how often you deploy and how long people leave tabs open. We picked 5. The files are tiny, so storage is not the limit.
+
+> ❗ **Warning:** Don't do this with an S3 lifecycle rule like "delete objects in `assets/` older than 30 days". S3 counts the age from when the object was [created](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html), not from when it was last used. A file that every build shares (a font, a vendor chunk that didn't change) keeps its name and its upload date. After a quiet month the rule deletes it out from under the live site. Count builds, not days.
+
+## 2. Make a missing asset a real 404
+
+Keeping old files fixes the common case. But a tab left open for a week will still ask for a file that's gone, and when that happens it should get a `404`, not a page. A real 404 shows up in your logs and your error tracker. A `200` with HTML does not.
+
+In **nginx**, give `/assets/` its own `location` with no fallback:
+
+```nginx
+server {
+  listen 80;
+  root /usr/share/nginx/html;
+  add_header X-Content-Type-Options nosniff always;
+  add_header_inherit merge;
+
+  location /assets/ {
+    try_files $uri =404;
+    add_header Cache-Control "public, max-age=31536000, immutable";
+  }
+
+  location = /index.html {
+    add_header Cache-Control "no-cache" always;
+  }
+
+  location / {
+    try_files $uri /index.html;
+  }
+}
+```
+
+Two **nginx** details that each cost me a run:
+
+- An `add_header` inside a `location` normally replaces *all* the `add_header` lines from the `server` block. Without `add_header_inherit merge;` the asset responses lost `nosniff`. That directive only exists from [nginx 1.29.3](https://nginx.org/en/docs/http/ngx_http_headers_module.html#add_header_inherit). On older versions, repeat the header in every `location`.
+- The first version had `always` on the asset `Cache-Control`. That sent `max-age=31536000, immutable` on the 404 as well, asking browsers to cache "not found" for a year. Without `always`, **nginx** only adds the header to success and redirect codes.
+
+```
+GET /assets/reports-C7ncOHPn.js
+HTTP/1.1 404 Not Found
+Content-Type: text/html
+X-Content-Type-Options: nosniff
+GET /assets/reports-DuBbVaDK.js
+HTTP/1.1 200 OK
+Content-Type: application/javascript
+Cache-Control: public, max-age=31536000, immutable
+X-Content-Type-Options: nosniff
+GET /reports
+HTTP/1.1 200 OK
+Content-Type: text/html
+Cache-Control: no-cache
+X-Content-Type-Options: nosniff
+```
+
+On its own, this doesn't stop the page breaking. With the old delete-everything deploy, the click still fails, but now with an honest error:
+
+```
+[response] 404 text/html /assets/reports-C7ncOHPn.js
+[console.error] Failed to load resource: the server responded with a status of 404 (Not Found)
+[pageerror] Failed to fetch dynamically imported module: http://localhost:8090/assets/reports-C7ncOHPn.js
+```
+
+On **CloudFront**, since the error mapping can't be scoped to a path, the fix is to remove the 403/404 → `/index.html` error responses and do the SPA routing before the request reaches S3 instead. A CloudFront Function on the viewer request can send any path whose last segment has no `.` to `/index.html`:
+
+```js
+function handler(event) {
+  var request = event.request;
+  var last = request.uri.split('/').pop();
+  if (last.indexOf('.') === -1) {
+    request.uri = '/index.html';
+  }
+  return request;
+}
+```
+
+I ran that handler in **Node.js** against a list of paths, which checks the logic but not the CloudFront runtime:
+
+```
+/                              -> /index.html
+/reports                       -> /index.html
+/reports/                      -> /index.html
+/orders/42                     -> /index.html
+/assets/reports-C7ncOHPn.js    -> /assets/reports-C7ncOHPn.js
+/favicon.svg                   -> /favicon.svg
+```
+
+The rule assumes your page routes never contain a dot. A route like `/users/jane.doe` would be treated as a file and get a 403 from S3. Check your router before you use it.
+
+## 3. Cache headers
+
+The cached `index.html` case needs a header, not a new deploy process.
+
+- `index.html` gets `Cache-Control: no-cache`. The browser can still store it, but must check with the server before using it. With an `ETag` that check is a cheap `304` when nothing changed.
+- Hashed files get `Cache-Control: public, max-age=31536000, immutable`. The name changes whenever the content changes, so there's nothing to check.
+
+The same two-visit test against the fixed server:
+
+```
+first visit: Home (build 1)
+--- deployed build 2 ---
+second visit body: "Home (build 2)\nReports"
+```
+
+```
+"GET / 200 200
+"GET /assets/index-CdVMEYuR.js 200 2854
+"GET / 200 200
+"GET /assets/index-BMTyv81O.js 200 2854
+```
+
+This time there are two `GET /` lines, and the second visit loads build 2.
+
+> ℹ️ On **CloudFront**, check the cache policy too. If its minimum TTL is above 0, CloudFront keeps `index.html` at the edge for at least that long, [even when the origin sends `no-cache`](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_CacheBehavior.html).
+
+## 4. A safety net in the browser
+
+Some tabs will outlive whatever `KEEP` you choose. For those, reloading the page is the right answer: the reload gets the current `index.html` and the current files.
+
+**Vite** fires a `vite:preloadError` event on `window` when a dynamic import fails. It was added in [Vite 4.4](https://github.com/vitejs/vite/pull/12084). Before [Vite 5.0.5](https://github.com/vitejs/vite/pull/15203) it didn't fire for a chunk that had no dependencies of its own, which is exactly the shape of the reports chunk here. The [Vite docs](https://vite.dev/guide/build.html#load-error-handling) suggest reloading the page in the handler. I added a guard so a chunk that is broken for good doesn't put the tab in a reload loop:
+
+```js
+window.addEventListener('vite:preloadError', () => {
+  const last = Number(sessionStorage.getItem('chunk-reload-at') ?? 0)
+  if (Date.now() - last < 10_000) return
+  sessionStorage.setItem('chunk-reload-at', String(Date.now()))
+  location.reload()
+})
+```
+
+Against the original, broken server, with build 1 open and build 2 deployed:
+
+```
+[response] 200 application/javascript /assets/index-C9-JCz7c.js
+before deploy: Home (build 1)
+--- deployed build 2 ---
+[response] 200 text/html /assets/reports-C7ncOHPn.js
+[console.error] Failed to load module script: Expected a JavaScript-or-Wasm module script but the server responded with a MIME type of "text/html". Strict MIME type checking is enforced for module scripts per HTML spec.
+[response] 200 application/javascript /assets/index-EUOfqWHu.js
+[response] 200 application/javascript /assets/reports-DuBbVaDK.js
+after click, h1: Reports (build 2)
+```
+
+The import fails, the page reloads, and the reload loads build 2. Frameworks often have their own version of this. Our real app's router reloads once when a lazy route fails to load, which is why we didn't need the event there.
+
+This net has a hole, and it is the cached `index.html` case. The event comes from **Vite**'s code inside your bundle. If the entry script never loads, that code never runs, and there's nothing to catch the error. Only the `no-cache` header fixes that one.
+
+# Is It Worth It?
+
+Yes, and most of it is small. The cache headers are two lines. The 404 is one `location` block, or on CloudFront, deleting the error responses and adding a short function. The client-side reload is six lines.
+
+Keeping old builds is the only part with a real cost: you need a deploy step that knows which files belong to which build, and you can't let your infrastructure tool own every file anymore. At work we took the asset upload out of **Terraform** and put it in a script, and told Terraform to forget the existing objects without deleting them (a `removed` block with `destroy = false`). That's more moving parts than `for_each` over a directory. It's still much less than chasing a bug that only shows up for people who aren't you.
+
+If you only do one thing, keep the previous builds' files. If you do two, add `no-cache` on `index.html`.
+
+# References
+
+[RFC 9111, HTTP Caching: 4.2.2 Calculating Heuristic Freshness](https://www.rfc-editor.org/rfc/rfc9111#section-4.2.2)
+
+[Vite: Load Error Handling](https://vite.dev/guide/build.html#load-error-handling)
+
+[Vite PR 12084: emit event to handle chunk load errors (Vite 4.4)](https://github.com/vitejs/vite/pull/12084)
+
+[Vite PR 15203: emit `vite:preloadError` for chunks without deps (Vite 5.0.5)](https://github.com/vitejs/vite/pull/15203)
+
+[nginx: ngx_http_headers_module (`add_header`, `add_header_inherit`)](https://nginx.org/en/docs/http/ngx_http_headers_module.html)
+
+[nginx: `try_files`](https://nginx.org/en/docs/http/ngx_http_core_module.html#try_files)
+
+[Amazon S3: GetObject (403 vs 404 for a missing object)](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+[Amazon S3: Expiring objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html)
+
+[Amazon CloudFront: Configure error response behaviour](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/custom-error-pages-procedure.html)
+
+[Amazon CloudFront API: DistributionConfig](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_DistributionConfig.html)
+
+[Amazon CloudFront API: CacheBehavior](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_CacheBehavior.html)
+
+[Amazon CloudFront Functions: URL rewrite example](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/example_cloudfront_functions_url_rewrite_single_page_apps_section.html)
+
+[MDN: X-Content-Type-Options](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Content-Type-Options)
