@@ -14,7 +14,7 @@ type: "post"
 
 Most of the **Go** services I work on talk to **PostgreSQL** through [pgx](https://github.com/jackc/pgx), and most of them never set a pool size. The default is fine until it isn't, and when it isn't, the symptoms rarely point at the pool. In the first case below the symptom was CI failing at random. In the second it was a slow endpoint where every query was fast.
 
-Do I understand every knob on a connection pool? Hard no. Both of these cost me a fair amount of time, so I rebuilt each one from scratch to check what was really going on.
+Both of these cost me a fair amount of time, so I rebuilt each one from scratch to check what was really going on.
 
 ## Building Blocks
 
