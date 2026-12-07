@@ -1,0 +1,503 @@
+---
+title: "Postgres Index-Only Scans Need Vacuum"
+slug: "postgres-index-only-scans-need-vacuum"
+date: "2026-12-07"
+hero: "/images/postgres-index-only-scans-need-vacuum-hero.jpg"
+description: "_7th December 2026 · 13 minute read_"
+type: "post"
+---
+
+
+> A covering index in **PostgreSQL** lets a query skip the table and read everything it needs from the index. That only works for pages that `VACUUM` has marked all-visible, and on a big insert-heavy table the default autovacuum settings can leave a large share of the table unmarked for a very long time. This post shows that happening on a 10 million row table, the one-line fix, and the other quiet ways an index-only scan stops happening.
+
+# Context
+
+At work I had a slow read path on a large table: a bit over half a billion rows, almost all of them inserts, with a query that fetched a few thousand rows for one account at a time. Each of those rows was on a different page, so each one was a random read from storage. The textbook answer is a covering index, so the query can be answered from the index alone.
+
+Before building it I checked how much of the table **Postgres** considered all-visible. The answer was 63%. That number turned out to matter more than the index did, and it took three changes before the index did anything useful at all:
+
+- The table had to be vacuumed, because autovacuum with default settings was never going to get to it.
+- The query had to stop selecting 34 columns, two of them `jsonb`, because no index can cover that.
+- An old `SET LOCAL enable_indexscan = off`, added a while back to force a bitmap scan, had to go.
+
+Once all three were done, storage reads for one account went from 1,845 to 49.
+
+Do I know the **Postgres** planner inside out? Hard no. I did get a couple of things wrong on the way, which I cover near the end.
+
+## Building Blocks
+
+- **Docker** with the `postgres:17` image (**PostgreSQL** 17.12)
+- The `pg_visibility` extension, which ships with **Postgres**
+- `postgres:12` (12.22) and `postgres:18` (18.7) for two version comparisons
+
+Everything in this post was run on a laptop, and the biggest step takes about 20 seconds.
+
+# What Does an Index-Only Scan Skip?
+
+An index entry in **Postgres** has no visibility information. It says "there is a row with these values at this location", but not whether the transaction that wrote it committed, or whether a later one deleted it. Normally the only way to find out is to read the row from the table (the heap).
+
+The **visibility map** is the shortcut. It holds two bits for every page in the table, and one of them says "every row on this page is visible to every transaction". When that bit is set, an index-only scan can trust the index and skip the page. When it is not set, it has to go and read the page anyway. The executor source has a comment for this case that I like a lot:
+
+```c
+if (!VM_ALL_VISIBLE(scandesc->heapRelation,
+                    ItemPointerGetBlockNumber(tid),
+                    &node->ioss_VMBuffer))
+{
+    /*
+     * Rats, we have to visit the heap to check visibility.
+     */
+```
+
+`EXPLAIN ANALYZE` reports each of those visits as `Heap Fetches`. Only `VACUUM` sets the all-visible bit, and any insert, update or delete on a page clears it again.
+
+# Let's Build a Table
+
+Let's make an events table with 10 million rows, and a covering index for "give me the times and amounts for one account". Autovacuum is switched off on the table for now so we can see the state straight after the load.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_visibility;
+
+CREATE TABLE events (
+  id          bigserial PRIMARY KEY,
+  account_id  int         NOT NULL,
+  created_at  timestamptz NOT NULL,
+  amount      numeric(12,2) NOT NULL,
+  description text        NOT NULL,
+  payload     jsonb       NOT NULL
+) WITH (autovacuum_enabled = false);
+
+INSERT INTO events (account_id, created_at, amount, description, payload)
+SELECT (g::bigint * 7919) % 100000 + 1,
+       timestamptz '2026-01-01' + g * interval '1 second',
+       (g % 50000) / 100.0,
+       'card payment ' || g,
+       jsonb_build_object('ref', g, 'note', repeat('x', 40))
+FROM generate_series(1, 10000000) AS g;
+
+CREATE INDEX events_account_created
+  ON events (account_id, created_at) INCLUDE (amount);
+ANALYZE events;
+```
+
+There are 100,000 accounts with 100 events each, and the multiply-and-modulo spreads each account's rows across the table so that no two of them share a page. That is roughly what a busy table with many accounts looks like.
+
+```
+INSERT 0 10000000
+Time: 15340.510 ms (00:15.341)
+CREATE INDEX
+Time: 2573.908 ms (00:02.574)
+```
+
+Now let's see how much of the table is all-visible.
+
+```sql
+SELECT relpages, relallvisible,
+       round(100.0 * relallvisible / nullif(relpages, 0), 1) AS pct_all_visible
+FROM pg_class WHERE relname = 'events';
+```
+
+```
+ relpages | relallvisible | pct_all_visible
+----------+---------------+-----------------
+   204068 |             0 |             0.0
+```
+
+None of it. And the planner knows that, so with a perfectly good covering index it does not even try an index-only scan:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT created_at, amount FROM events WHERE account_id = 4242;
+```
+
+```
+ Bitmap Heap Scan on events (actual time=0.041..0.667 rows=100 loops=1)
+   Recheck Cond: (account_id = 4242)
+   Heap Blocks: exact=100
+   Buffers: shared hit=14 read=90
+   ->  Bitmap Index Scan on events_account_created (actual time=0.027..0.027 rows=100 loops=1)
+         Index Cond: (account_id = 4242)
+         Buffers: shared read=4
+```
+
+The planner costs an index-only scan using `relallvisible / relpages` from `pg_class`. At zero, it expects to visit the heap for every row, so the covering index has no advantage and it picks a bitmap scan instead. If we take bitmap scans away, we can see what an index-only scan would have done:
+
+```sql
+SET enable_bitmapscan = off;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT created_at, amount FROM events WHERE account_id = 4243;
+```
+
+```
+ Index Only Scan using events_account_created on events (actual time=0.026..0.589 rows=100 loops=1)
+   Index Cond: (account_id = 4243)
+   Heap Fetches: 100
+   Buffers: shared hit=19 read=86
+```
+
+100 rows, 100 heap fetches, 105 buffers. It is an index-only scan in name only.
+
+Now let's vacuum.
+
+```sql
+VACUUM (VERBOSE) events;
+```
+
+```
+pages: 0 removed, 204068 remain, 204068 scanned (100.00% of total)
+tuples: 0 removed, 10000000 remain, 0 are dead but not yet removable
+...
+system usage: CPU: user: 0.32 s, system: 0.34 s, elapsed: 0.82 s
+```
+
+There was nothing to clean up, not a single dead row. The only useful thing this vacuum did was set the visibility map, which is all we wanted from it.
+
+```
+ relpages | relallvisible | pct_all_visible
+----------+---------------+-----------------
+   204068 |        204068 |           100.0
+```
+
+```
+ Index Only Scan using events_account_created on events (actual time=0.014..0.019 rows=100 loops=1)
+   Index Cond: (account_id = 4244)
+   Heap Fetches: 0
+   Buffers: shared hit=11
+```
+
+The planner now picks the index-only scan by itself. Heap fetches dropped from 100 to 0, buffers from 105 to 11, and execution time from 0.6 ms to 0.03 ms. One visibility map page covers about 32,000 heap pages, so the map for this whole table is 7 pages, and the 11 buffers are most likely the 4 index pages the earlier scan read plus those 7 map pages.
+
+> ℹ️ The `dirtied` count you sometimes see on a plain `SELECT` is the reader setting hint bits on rows it had to check in the heap. A read can cause writes, which is one more reason to keep heap fetches low.
+
+# Why Doesn't Autovacuum Fix This?
+
+It does, eventually. The question is when. From the **PostgreSQL** 17 docs, autovacuum vacuums a table when either of these is exceeded:
+
+```
+vacuum threshold        = autovacuum_vacuum_threshold        + autovacuum_vacuum_scale_factor        * reltuples
+vacuum insert threshold = autovacuum_vacuum_insert_threshold + autovacuum_vacuum_insert_scale_factor * reltuples
+```
+
+The first counts dead rows (from updates and deletes). The second counts rows inserted since the last vacuum. Here are the defaults on 17:
+
+```sql
+SHOW autovacuum_vacuum_threshold;            -- 50
+SHOW autovacuum_vacuum_scale_factor;         -- 0.2
+SHOW autovacuum_vacuum_insert_threshold;     -- 1000
+SHOW autovacuum_vacuum_insert_scale_factor;  -- 0.2
+```
+
+So both triggers wait until about 20% of the table has changed. On the 10 million row table, the insert trigger is `1000 + 0.2 * 10,000,000 = 2,001,000` inserts. Let's turn autovacuum back on with its defaults and add 1.5 million new events, 15% of the table, which is a normal amount of growth for a busy table.
+
+```sql
+ALTER TABLE events RESET (autovacuum_enabled);
+
+INSERT INTO events (account_id, created_at, amount, description, payload)
+SELECT (g::bigint * 7919) % 100000 + 1,
+       timestamptz '2026-01-01' + g * interval '1 second',
+       (g % 50000) / 100.0,
+       'card payment ' || g,
+       jsonb_build_object('ref', g, 'note', repeat('x', 40))
+FROM generate_series(10000001, 11500000) AS g;
+```
+
+After waiting a little over two minutes (autovacuum checks each database once a minute by default):
+
+```sql
+SELECT n_live_tup, n_ins_since_vacuum, last_vacuum, last_autovacuum, last_autoanalyze
+FROM pg_stat_user_tables WHERE relname = 'events';
+```
+
+```
+n_live_tup         | 11500024
+n_ins_since_vacuum | 1500000
+last_vacuum        | 2026-12-07 13:19:59.477852+00
+last_autovacuum    |
+last_autoanalyze   | 2026-12-07 13:21:22.607709+00
+```
+
+```
+ reltuples | relpages | relallvisible | pct_all_visible
+-----------+----------+---------------+-----------------
+  11500024 |   234680 |        204067 |            87.0
+```
+
+Autoanalyze ran. Autovacuum did not, and the table is 87% all-visible. That sounds fine until you look at **which** 13% is missing. It is the newest data, and the newest data is usually what people query.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT created_at, amount FROM events
+WHERE account_id = 4245 AND created_at >= '2026-04-26';
+```
+
+```
+ Index Only Scan using events_account_created on events (actual time=0.025..0.112 rows=15 loops=1)
+   Index Cond: ((account_id = 4245) AND (created_at >= '2026-04-26 00:00:00+00'::timestamp with time zone))
+   Heap Fetches: 15
+   Buffers: shared hit=5 read=15 dirtied=15
+```
+
+Every row is a heap fetch. Also note that autoanalyze has just raised `reltuples` to 11.5 million, which moved the insert trigger up to 2,301,000. On a growing table the target keeps moving away.
+
+## The Fix
+
+Both settings can be changed per table. For an insert-heavy table, the insert scale factor is the one that keeps the visibility map current:
+
+```sql
+ALTER TABLE events SET (autovacuum_vacuum_insert_scale_factor = 0.01);
+```
+
+That brings the trigger down to `1000 + 0.01 * 11,500,024`, about 116,000 inserts. We are already past that, so the next autovacuum round picks the table up:
+
+```
+n_ins_since_vacuum | 0
+last_autovacuum    | 2026-12-07 13:23:30.51396+00
+```
+
+```
+ reltuples | relpages | relallvisible | pct_all_visible
+-----------+----------+---------------+-----------------
+  11499921 |   234680 |        234680 |           100.0
+```
+
+```
+ Index Only Scan using events_account_created on events (actual time=0.018..0.023 rows=15 loops=1)
+   Heap Fetches: 0
+   Buffers: shared hit=6
+```
+
+The cost is more frequent vacuums. On an insert-only table they are cheap, because `VACUUM` skips pages that are already all-visible and mostly scans what is new. The first vacuum on a neglected big table is the expensive one, because it has to read every unmarked page. At work I ran that one by hand in a quiet window rather than wait for autovacuum.
+
+## How Bad Does It Get on a Big Table?
+
+Here is the same arithmetic for the half-billion row table from work, at about 563 million rows:
+
+| Trigger | Default formula | Fires after |
+|---|---|---|
+| Dead rows | `50 + 0.2 * 563M` | ~112.6M dead rows |
+| Inserts | `1000 + 0.2 * 563M` | ~112.6M inserts |
+| Inserts, at 0.005 | `1000 + 0.005 * 563M` | ~2.8M inserts |
+
+We set 0.005 there. Because it is a scale factor, the trigger stays at the same fraction of the table as it grows, so you do not need to revisit it every time the table gets bigger.
+
+## Which Version Are You On?
+
+The insert trigger is new-ish. It arrived in **PostgreSQL** 13. Before that, a table that only gets inserts had no dead rows to count, so autovacuum would not vacuum it at all until it had to for transaction ID wraparound (200 million transactions by default). Let's check that, with a 100,000 row table that is vacuumed, then given 50,000 more inserts, on three versions:
+
+```sql
+CREATE TABLE audit_log (id bigint, msg text);
+INSERT INTO audit_log SELECT g, 'event ' || g FROM generate_series(1, 100000) g;
+VACUUM ANALYZE audit_log;
+INSERT INTO audit_log SELECT g, 'event ' || g FROM generate_series(100001, 150000) g;
+-- wait two minutes
+```
+
+```
+== PG 12
+ last_autovacuum |       last_autoanalyze        | relpages | relallvisible
+-----------------+-------------------------------+----------+---------------
+                 | 2026-12-07 13:26:46.472866+00 |      956 |           636
+== PG 17
+        last_autovacuum        |       last_autoanalyze        | relpages | relallvisible
+-------------------------------+-------------------------------+----------+---------------
+ 2026-12-07 13:26:32.246676+00 | 2026-12-07 13:26:32.302112+00 |      956 |           956
+== PG 18
+        last_autovacuum        |       last_autoanalyze        | relpages | relallvisible
+-------------------------------+-------------------------------+----------+---------------
+ 2026-12-07 13:26:47.033091+00 | 2026-12-07 13:26:47.091754+00 |      956 |           956
+```
+
+**PostgreSQL** 12 analyses the table but never vacuums it, so the new third of the table stays unmarked. 12 is out of support, but plenty of databases still run it.
+
+**PostgreSQL** 18 changed both formulas. The dead row trigger is now capped by a new setting, `autovacuum_vacuum_max_threshold` (100 million by default), so a huge table gets vacuumed after 100 million dead rows at the latest. The insert trigger is now scaled by the part of the table that is **not** frozen, which makes it fire sooner on a table that is mostly old, frozen data. The 563 million row example above is the 17 behaviour.
+
+> ❗ **Warning:** The insert and dead row counts that drive autovacuum live in the cumulative statistics, which are thrown away after a crash, an immediate shutdown or a failover. After an immediate shutdown on 17, `n_live_tup` and `n_ins_since_vacuum` both read 0, and the count towards the next autovacuum starts again from zero. `pg_class.relpages` and `relallvisible` survive, so use those to judge the visibility map, not `pg_stat_user_tables`.
+
+# Updates Clear the Bit Too
+
+The visibility map is per page, so a single update to one row clears the bit for the whole page. That includes HOT updates (heap-only tuple updates, where **Postgres** puts the new row version on the same page and does not touch the indexes). Let's show it on a small table with some free space on each page:
+
+```sql
+CREATE TABLE orders (
+  id          bigint PRIMARY KEY,
+  customer_id int  NOT NULL,
+  status      text NOT NULL,
+  note        text NOT NULL
+) WITH (fillfactor = 80, autovacuum_enabled = false);
+CREATE INDEX orders_customer ON orders (customer_id) INCLUDE (status);
+INSERT INTO orders SELECT g, g % 1000, 'paid', 'n/a' FROM generate_series(1, 100000) g;
+VACUUM orders;
+-- all_visible: 800 of 800 pages
+
+UPDATE orders SET note = 'called customer' WHERE id % 100 = 1;
+```
+
+```
+ step               | n_tup_upd | n_tup_hot_upd
+--------------------+-----------+---------------
+ note (not indexed) |      1000 |          1000
+```
+
+```
+ all_visible
+-------------
+           0
+```
+
+1,000 HOT updates, about one per page, and the table went from 800 all-visible pages to none. Every index-only scan on this table now goes to the heap until the next vacuum.
+
+A non-HOT update is worse, because it also adds a second index entry, and the old one still points at the dead row version. Back on the events table, the pages are full after the load, so an update cannot keep the new version on the same page and none of them can be HOT. After updating the `description` of the 115 rows for one account:
+
+```
+ Index Only Scan using events_account_created on events (actual time=0.026..0.241 rows=115 loops=1)
+   Index Cond: (account_id = 4246)
+   Heap Fetches: 230
+   Buffers: shared hit=459
+```
+
+230 heap fetches to return 115 rows. Half of them were only to find out that the old versions are dead.
+
+# Other Ways the Index-Only Scan Disappears
+
+## Selecting One More Column
+
+An index-only scan needs every column the query uses to be in the index. Add one column that is not, and the plan changes completely, even on a table that is 100% all-visible:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT created_at, amount, description FROM events WHERE account_id = 4249;
+```
+
+```
+ Bitmap Heap Scan on events (actual time=0.327..1.340 rows=115 loops=1)
+   Recheck Cond: (account_id = 4249)
+   Heap Blocks: exact=115
+   Buffers: shared hit=5 read=115
+```
+
+This was the real problem at work. The index had been live for a while and had done nothing, because the read selected 34 columns, two of them `jsonb`. You are not going to cover that with an `INCLUDE` list. The fix was in the application: trace what the code actually used from each row (nine columns, as it turned out) and select only those.
+
+## Turning Off Index Scans
+
+This is the one I want to be careful about, because the claim I wrote at work ("**Postgres** will not choose an index-only scan unless index scans are enabled") is close but not exact. There are two settings, and they do different things.
+
+`enable_indexonlyscan = off` stops the planner from building an index-only scan path at all. In the 17 source, `check_index_only()` returns false straight away:
+
+```c
+/* Index-only scans must be enabled */
+if (!enable_indexonlyscan)
+    return false;
+```
+
+`enable_indexscan = off` covers both plain index scans and index-only scans, because they are costed by the same function, `cost_index()`. But it does not remove them. On 17 it adds a huge constant to their cost:
+
+```c
+if (!enable_indexscan)
+    startup_cost += disable_cost;
+/* we don't need to check enable_indexonlyscan; indxpath.c does that */
+```
+
+In practice the planner picks anything else that is available:
+
+```sql
+SET enable_indexscan = off;
+EXPLAIN SELECT created_at, amount FROM events WHERE account_id = 4249;
+```
+
+```
+ Bitmap Heap Scan on events  (cost=5.44..455.33 rows=114 width=14)
+   Recheck Cond: (account_id = 4249)
+   ->  Bitmap Index Scan on events_account_created  (cost=0.00..5.41 rows=114 width=0)
+```
+
+But if every other option is also switched off, the "disabled" index-only scan is still the cheapest plan, and you get it anyway, with the penalty in plain sight:
+
+```sql
+SET enable_bitmapscan = off;
+SET enable_seqscan = off;
+EXPLAIN SELECT created_at, amount FROM events WHERE account_id = 4249;
+```
+
+```
+ Index Only Scan using events_account_created on events  (cost=10000000000.56..10000000010.56 rows=114 width=14)
+   Index Cond: (account_id = 4249)
+```
+
+**PostgreSQL** 18 replaced the cost penalty with a count of disabled nodes, which the planner compares first. Same query shape on 18:
+
+```
+ Index Only Scan using t_a on t  (cost=0.42..7.90 rows=199 width=4)
+   Disabled: true
+   Index Cond: (a = 7)
+```
+
+So the accurate version is: `enable_indexscan = off` makes the planner avoid index-only scans whenever it has any alternative, and a bitmap scan is nearly always an alternative. For the code at work that meant the same thing, because the old `SET LOCAL enable_indexscan = off` was there precisely to force a bitmap scan. It had been a reasonable choice for the old 34-column query. It quietly made the new index useless.
+
+# Two Things I Got Wrong
+
+While cleaning up indexes on another big table at work, I went in with two reasons to drop an old partial index, and neither survived checking.
+
+**"It is blocking HOT updates, because the column is in the update's SET list."** **Postgres** does not look at the SET list. It compares the old and new values of each indexed column, and if none of them changed, the update can still be HOT. The application was writing NULL over NULL, so nothing was blocked. Here is the same thing on the `orders` table, where `status` is in the index:
+
+```
+ step              | n_tup_upd | n_tup_hot_upd
+-------------------+-----------+---------------
+ status = status   |      2000 |          2000
+ status = refunded |      3000 |          2000
+```
+
+`SET status = status` gave 1,000 more HOT updates. Only a real change to `status` produced non-HOT updates.
+
+**"Dropping it will save an index write on every insert."** The index was partial, `WHERE merchant_id IS NOT NULL`, and every new row had a NULL there. **Postgres** checks the predicate on insert and skips the index when it is false:
+
+```sql
+CREATE TABLE lines (id bigint, merchant_id bigint);
+CREATE INDEX lines_merchant ON lines (merchant_id) WHERE merchant_id IS NOT NULL;
+INSERT INTO lines SELECT g, NULL FROM generate_series(1, 1000000) g;
+-- table 35 MB, index 8192 bytes
+INSERT INTO lines SELECT g, g FROM generate_series(1, 1000000) g;
+-- table 77 MB, index 21 MB
+```
+
+A million inserts that fail the predicate leave the index at a single 8 KB page, which is just its metapage. The insert path was already skipping it.
+
+The index was still worth dropping (it was large, cold and every vacuum had to scan it), but for narrower reasons than the ones I started with.
+
+# Is This Worth It?
+
+At work, with the table at 97.5% all-visible and the query down to the nine columns it needed, one account's read went from 1,845 storage reads to 49, with 38 heap fetches for 2,056 rows. That is a real result, but it came from three changes together. The index alone did nothing, and it added about 12% to the size of the table.
+
+What I would do on any big table with a covering index:
+
+- Look at `relallvisible / relpages` in `pg_class` before you build the index. If it is low, fix vacuum first, or the index will be judged on an unfair number.
+- On an insert-heavy table, set `autovacuum_vacuum_insert_scale_factor` per table. The default of 0.2 is fine for small tables and far too lazy for big ones.
+- Read `Heap Fetches` in `EXPLAIN (ANALYZE, BUFFERS)`. An index-only scan with heap fetches close to its row count is a normal index scan wearing a different label.
+- Select only the columns the code uses. One extra column is enough to lose the index-only scan.
+- Treat `enable_*` settings as tools for testing plans in a session, not something to leave in application code. They outlive the reason they were added.
+
+# References
+
+[Index-Only Scans and Covering Indexes | PostgreSQL Documentation](https://www.postgresql.org/docs/17/indexes-index-only-scans.html)
+
+[Visibility Map | PostgreSQL Documentation](https://www.postgresql.org/docs/17/storage-vm.html)
+
+[The Autovacuum Daemon | PostgreSQL 17 Documentation](https://www.postgresql.org/docs/17/routine-vacuuming.html#AUTOVACUUM)
+
+[The Autovacuum Daemon | PostgreSQL 18 Documentation](https://www.postgresql.org/docs/18/routine-vacuuming.html#AUTOVACUUM)
+
+[autovacuum_vacuum_max_threshold | PostgreSQL 18 Documentation](https://www.postgresql.org/docs/18/runtime-config-vacuum.html#GUC-AUTOVACUUM-VACUUM-MAX-THRESHOLD)
+
+[Planner Method Configuration (enable_indexscan, enable_indexonlyscan) | PostgreSQL Documentation](https://www.postgresql.org/docs/17/runtime-config-query.html#RUNTIME-CONFIG-QUERY-ENABLE)
+
+[Cumulative Statistics System | PostgreSQL Documentation](https://www.postgresql.org/docs/17/monitoring-stats.html)
+
+[Heap-Only Tuples (HOT) | PostgreSQL Documentation](https://www.postgresql.org/docs/17/storage-hot.html)
+
+[Partial Indexes | PostgreSQL Documentation](https://www.postgresql.org/docs/17/indexes-partial.html)
+
+[pg_visibility | PostgreSQL Documentation](https://www.postgresql.org/docs/17/pgvisibility.html)
+
+[costsize.c (REL_17_STABLE) | PostgreSQL source](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/optimizer/path/costsize.c)
+
+[indxpath.c (REL_17_STABLE) | PostgreSQL source](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/optimizer/path/indxpath.c)
+
+[nodeIndexonlyscan.c (REL_17_STABLE) | PostgreSQL source](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/executor/nodeIndexonlyscan.c)
