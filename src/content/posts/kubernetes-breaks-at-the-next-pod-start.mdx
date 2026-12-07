@@ -1,0 +1,380 @@
+---
+title: "Kubernetes Checks a Pod's Dependencies Only When It Starts"
+slug: "kubernetes-breaks-at-the-next-pod-start"
+date: "2026-12-07"
+hero: "/images/kubernetes-breaks-at-the-next-pod-start-hero.jpg"
+description: "_7th December 2026 · 14 minute read_"
+type: "post"
+---
+
+
+> **Kubernetes** checks most of the things a pod refers to only when the pod, or its container, starts. Delete a ServiceAccount, a Secret, a ConfigMap or a container image that a running pod uses, and nothing breaks until the next reschedule, node rotation or cluster upgrade. This post reproduces each case on a local cluster, shows what fails and when, and finishes with a small script that answers "would this pod start right now?".
+
+# Context
+
+At work I have now seen the same failure three times, with three different objects.
+
+The first was a ServiceAccount. A security change replaced the ServiceAccount used by two services. The new Helm values reached production for one of them but not the other, and the old ServiceAccount was deleted. The pods of the second service carried on running for about two months. Then a cluster upgrade drained the nodes, and the ReplicaSet could not create a single new pod.
+
+The second was a Secret. During a later round of upgrades we found a log collector in one environment that referred to a Secret which didn't exist there. Its pods had loaded the value into their environment when they started, and kept working. The first node rotation rescheduled them, and they never came back.
+
+The third was a container image. A registry retention rule deleted the image tags that production was running. Nothing happened until a pod restarted, and then it could not pull its image.
+
+In each case the change and the outage were weeks or months apart, so the outage looked like it was caused by whatever happened on the day. It wasn't.
+
+```mermaid
+---
+config:
+  gantt:
+    useWidth: 1000
+---
+gantt
+    dateFormat YYYY-MM-DD
+    axisFormat %b
+    section Change
+    ServiceAccount deleted     : milestone, c1, 2026-03-02, 2026-03-02
+    section Pods
+    Old pods keep running      : active, p1, 2026-03-02, 2026-05-04
+    Upgrade drains nodes       : milestone, p2, 2026-05-04, 2026-05-04
+    No new pods can be created : crit, p3, 2026-05-04, 2026-05-05
+```
+
+The dates are illustrative, the shape is not. Let's reproduce each case and see exactly where Kubernetes notices.
+
+## Building Blocks
+
+Everything below was run on my laptop with:
+
+- **kind** v0.33.0, which runs **Kubernetes** v1.37.0 by default
+- **kubectl** v1.37.0
+- A local `registry:2` container, wired into kind using [kind's local registry guide](https://kind.sigs.k8s.io/docs/user/local-registry/)
+- `busybox:1.37` and `curlimages/curl:8.17.0` as the workloads
+- **jq** 1.8.1 and **Docker** 29
+
+The cluster has one control-plane node and two workers, because one of the image tests needs a node that has never seen the image.
+
+# Who Checks What, and When?
+
+There are two checkpoints, and neither of them runs again while a container is up.
+
+1. **Admission**, in the API server, when a pod object is **created**. The ServiceAccount admission controller rejects a pod whose ServiceAccount doesn't exist. A pod that already exists is never admitted again.
+2. **The kubelet**, on the node, every time it **starts a container**. This is where Secrets and ConfigMaps used in `env` are read, and where the image is pulled.
+
+The table is the short version of this whole post. Each row is something I ran.
+
+| Deleted | Running pod | Container restarts in the same pod | New pod |
+|---|---|---|---|
+| ServiceAccount | Keeps running (but see the token section) | Starts | Rejected at admission |
+| Secret or ConfigMap in `env` | Keeps running | `CreateContainerConfigError` | `CreateContainerConfigError` |
+| Secret in a volume | Keeps the last files | Not tested | Stuck in `ContainerCreating` |
+| Image, `imagePullPolicy: Always` | Keeps running | `ErrImagePull` | `ErrImagePull` |
+| Image, `IfNotPresent` | Keeps running | Starts | Starts only on nodes with the image cached |
+
+# A Deleted ServiceAccount
+
+Here's a Deployment with its own ServiceAccount.
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orders
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: orders}
+  template:
+    metadata:
+      labels: {app: orders}
+    spec:
+      serviceAccountName: orders
+      containers:
+      - name: app
+        image: busybox:1.37
+        command: ["sleep", "infinity"]
+```
+
+Let's delete the ServiceAccount and look at the pods.
+
+```
+$ kubectl delete serviceaccount orders
+serviceaccount "orders" deleted from demo namespace
+
+$ kubectl get pods
+NAME                      READY   STATUS    RESTARTS   AGE
+orders-55dd6f9765-mql2h   1/1     Running   0          28s
+orders-55dd6f9765-pspdp   1/1     Running   0          28s
+```
+
+Nothing. Now delete one pod, which is what a node drain does.
+
+```
+$ kubectl delete pod orders-55dd6f9765-mql2h
+
+$ kubectl get pods
+NAME                      READY   STATUS    RESTARTS   AGE
+orders-55dd6f9765-pspdp   1/1     Running   0          63s
+
+$ kubectl get deploy orders
+NAME     READY   UP-TO-DATE   AVAILABLE   AGE
+orders   1/2     1            1           63s
+
+$ kubectl get events --field-selector reason=FailedCreate
+LAST SEEN   TYPE      REASON         OBJECT                         MESSAGE
+5s          Warning   FailedCreate   replicaset/orders-55dd6f9765   Error creating: pods "orders-55dd6f9765-" is forbidden: error looking up service account demo/orders: serviceaccount "orders" not found
+```
+
+There is no failing pod to look at. The pod is never created, so the only trace is an event on the **ReplicaSet** and a Deployment that is one replica short. If you're used to looking for pods in a bad state, there aren't any.
+
+The [service account docs](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/) say this directly: the admission controller "ensures that the ServiceAccount referenced by the incoming Pod exists", and rejects the pod if it doesn't. Admission runs on API requests that create, change or delete objects. Nothing re-admits a pod that is already running.
+
+A crashing container is not enough to trigger it either. I ran a pod that exits every 20 seconds, deleted its ServiceAccount, and it kept restarting happily (`RESTARTS 2` after 90 seconds). Only a **new pod** goes through admission.
+
+## Running Doesn't Mean Working
+
+This is the part I didn't expect. The pod keeps running, but its ServiceAccount token stops being accepted.
+
+Every pod gets a token bound to its ServiceAccount and to the pod itself. When the API server checks that token, it looks up both objects. I ran a `curl` pod that asks the API server who it is, then deleted its ServiceAccount.
+
+```
+# before
+      "username": "system:serviceaccount:demo:reports",
+
+# about 30 seconds after deleting the ServiceAccount
+  "message": "Unauthorized",
+  "code": 401
+```
+
+So anything in the pod that talks to the Kubernetes API (a controller, an operator, a leader election lease) fails straight away, while the pod itself shows `Running`. A call made 3 seconds after the delete still succeeded, which I put down to the API server's cache catching up.
+
+Tokens for outside systems are a slower fuse. Workload identity setups (the cloud provider kind, where a pod swaps its token for cloud credentials) mount a second, projected token with their own audience. The kubelet refreshes that token before it expires, and to do that it has to ask the API server for a new one. I mounted one with `expirationSeconds: 600` and deleted the ServiceAccount.
+
+```
+$ kubectl exec exporter -- cat /var/run/secrets/cloud/token   # payload decoded with jq
+{"iat":"2026-12-07T13:22:42Z","exp":"2026-12-07T13:32:42Z"}
+
+# at 13:34:35Z, two minutes after it expired, the file still holds the same token
+
+$ kubectl get events --field-selector involvedObject.name=exporter
+16s   Warning   FailedMount   pod/exporter   MountVolume.SetUp failed for volume "cloud-token" : failed to fetch token: serviceaccounts "exporter" not found
+```
+
+The file kept the expired token. An outside system that checks the token offline only looks at the signature and the expiry (the docs warn that offline validators "do not verify the claims embedded in the JWT token to be current"), so it would accept that token until it expires, then refuse it. How long that takes depends on the token lifetime your setup uses. I didn't test a real cloud provider.
+
+> ℹ️ The `FailedMount` warning on a running pod is one of the few early signals you get. It's worth alerting on.
+
+# A Deleted Secret
+
+Secrets used as environment variables are read once, when the kubelet starts the container.
+
+```yaml
+env:
+- name: DB_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: invoices-db
+      key: password
+```
+
+Delete the Secret, then delete the pod.
+
+```
+$ kubectl delete secret invoices-db
+$ kubectl delete pod -l app=invoices
+
+$ kubectl get pods -l app=invoices
+NAME                        READY   STATUS                       RESTARTS   AGE
+invoices-5ddf6f9b66-h964m   0/1     CreateContainerConfigError   0          40s
+
+$ kubectl get events --field-selector involvedObject.name=invoices-5ddf6f9b66-h964m
+40s   Normal    Scheduled   pod/invoices-5ddf6f9b66-h964m   Successfully assigned demo/invoices-5ddf6f9b66-h964m to refs-demo-worker2
+1s    Normal    Pulled      pod/invoices-5ddf6f9b66-h964m   Container image "busybox:1.37" already present on machine and can be accessed by the pod
+1s    Warning   Failed      pod/invoices-5ddf6f9b66-h964m   Error: secret "invoices-db" not found
+```
+
+Unlike the ServiceAccount, this one doesn't need a new pod. A container that crashes inside an existing pod is rebuilt from the pod spec, so its environment is resolved again. My crashing test pod went straight to `CreateContainerConfigError` on its first restart and stayed there with `RESTARTS 0`. A ConfigMap in `envFrom` fails the same way (`Error: configmap "settings" not found`).
+
+## What About a Secret Mounted as a Volume?
+
+The [Secret docs](https://kubernetes.io/docs/concepts/configuration/secret/) explain that mounted Secrets are updated "using an eventually-consistent approach". They don't say what happens when the Secret is deleted, so I tested it.
+
+```
+$ kubectl delete secret billing-cert    # at 13:22:51Z
+
+# at 13:25:55Z, three minutes later
+$ kubectl exec billing-8f54f94f4-jx92g -- cat /etc/cert/tls.key
+not-a-real-key
+```
+
+The running pod kept the last files it had. The kubelet tried to refresh the volume, failed, backed off (1m4s, then 2m2s), and left the old content in place. It did raise a warning on the pod.
+
+```
+60s   Warning   FailedMount   pod/billing-8f54f94f4-jx92g   MountVolume.SetUp failed for volume "cert" : secret "billing-cert" not found
+```
+
+A new pod never got past `ContainerCreating`, with that same `FailedMount` event.
+
+## Is `optional: true` a Fix?
+
+Only if the program can run without the value. With `optional: true`, the pod starts and the variable is simply empty.
+
+```
+$ kubectl get pod invoices-optional
+NAME                READY   STATUS    RESTARTS   AGE
+invoices-optional   1/1     Running   0          15s
+
+$ kubectl exec invoices-optional -- sh -c 'echo "DB_PASSWORD=[${DB_PASSWORD}]"'
+DB_PASSWORD=[]
+```
+
+That swaps a pod that won't start for a pod that starts without its database password. Most of the time I would rather have the first one.
+
+# A Deleted Image
+
+For images I pushed `orders-api:v1` to the local registry and ran it with `imagePullPolicy: Always`, pinned to one worker. Then I deleted the image from the registry.
+
+```
+$ curl -X DELETE localhost:5051/v2/orders-api/manifests/sha256:e17097ae...
+202
+$ curl localhost:5051/v2/orders-api/tags/list
+{"name":"orders-api","tags":null}
+
+$ kubectl get pods -l app=orders-api
+NAME                          READY   STATUS    RESTARTS   AGE
+orders-api-6f5bc48bc5-xcllw   1/1     Running   0          5s
+```
+
+Still running. The image is already unpacked on the node, so the running container doesn't need the registry. Delete the pod, and the replacement lands on the **same node** (it's pinned there), which still has the image.
+
+```
+$ kubectl get pods -l app=orders-api
+NAME                          READY   STATUS             RESTARTS   AGE
+orders-api-6f5bc48bc5-clb7p   0/1     ImagePullBackOff   0          25s
+
+Warning   Failed   pod/orders-api-6f5bc48bc5-clb7p   Failed to pull image "localhost:5051/orders-api:v1": rpc error: code = NotFound desc = failed to pull and unpack image "localhost:5051/orders-api:v1": failed to resolve reference "localhost:5051/orders-api:v1": localhost:5051/orders-api:v1: not found
+```
+
+With `Always`, the kubelet asks the runtime to pull "every time the kubelet launches a container" ([images docs](https://kubernetes.io/docs/concepts/containers/images/#image-pull-policy)). The runtime has to resolve the tag to a digest at the registry first, so a cached copy on the node doesn't help. That includes a crash restart in the same pod: my crashing test pod went to `ErrImagePull` on its first restart.
+
+`IfNotPresent` is the default for any tag other than `:latest`, and it only helps on nodes that already have the image. I created one pod on each worker after the image was deleted.
+
+```
+NAME                READY   STATUS             NODE
+cached-on-worker    1/1     Running            refs-demo-worker
+cached-on-worker2   0/1     ImagePullBackOff   refs-demo-worker2
+```
+
+A node rotation or an upgrade gives you new nodes with empty caches, which is exactly when you need the image most.
+
+## How Did Production Lose Its Image?
+
+Our registry had a lifecycle rule to keep the last few images per repository. It counts every manifest as an image, and a default `docker build` with **Docker** 29 pushes three of them for one build.
+
+```
+$ docker build -t localhost:5051/prov:v1 img && docker push localhost:5051/prov:v1
+$ docker buildx imagetools inspect --raw localhost:5051/prov:v1 | jq -r '.mediaType,
+    (.manifests[] | "\(.mediaType) \(.platform.os)/\(.platform.architecture) \(.annotations["vnd.docker.reference.type"] // "")")'
+application/vnd.oci.image.index.v1+json
+application/vnd.oci.image.manifest.v1+json linux/arm64
+application/vnd.oci.image.manifest.v1+json unknown/unknown attestation-manifest
+```
+
+That's the index, the image, and a provenance attestation. A "keep 3" rule kept one build, so building anything new (even a build whose deploy was cancelled) expired the image production was running. Building with `--provenance=false` pushes a single manifest. Check how your own registry counts before trusting a keep-N rule.
+
+# Would This Pod Start Now?
+
+Nothing in Kubernetes re-checks a running pod against the objects it needs. So I wrote a small check. It lists every running or pending pod, collects the ServiceAccount, Secrets and ConfigMaps it refers to (skipping `optional: true`), and prints the ones that no longer exist.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+refs=$(mktemp); have=$(mktemp)
+
+kubectl get pods -A -o json | jq -r '
+  .items[]
+  | select(.status.phase == "Running" or .status.phase == "Pending")
+  | select(.metadata.deletionTimestamp == null)
+  | .metadata.namespace as $ns
+  | .metadata.name as $pod
+  | .status.phase as $phase
+  | .spec as $s
+  | ([$s.containers[]?, $s.initContainers[]?, $s.ephemeralContainers[]?]) as $c
+  | (
+      [ "ServiceAccount " + ($s.serviceAccountName // "default") ],
+      [ $c[].env[]?.valueFrom.secretKeyRef    | select(. != null and .optional != true) | "Secret " + .name ],
+      [ $c[].envFrom[]?.secretRef             | select(. != null and .optional != true) | "Secret " + .name ],
+      [ $s.volumes[]?.secret                  | select(. != null and .optional != true) | "Secret " + .secretName ],
+      [ $s.volumes[]?.projected.sources[]?.secret | select(. != null and .optional != true) | "Secret " + .name ],
+      [ $c[].env[]?.valueFrom.configMapKeyRef | select(. != null and .optional != true) | "ConfigMap " + .name ],
+      [ $c[].envFrom[]?.configMapRef          | select(. != null and .optional != true) | "ConfigMap " + .name ],
+      [ $s.volumes[]?.configMap               | select(. != null and .optional != true) | "ConfigMap " + .name ],
+      [ $s.volumes[]?.projected.sources[]?.configMap | select(. != null and .optional != true) | "ConfigMap " + .name ]
+    )
+  | .[]
+  | "\($ns) \($pod) \($phase) \(.)"
+' | sort -u > "$refs"
+
+kubectl get serviceaccounts,secrets,configmaps -A -o json \
+  | jq -r '.items[] | "\(.metadata.namespace) \(.kind) \(.metadata.name)"' \
+  | sort -u > "$have"
+
+printf "%-6s %-26s %-8s %-15s %s\n" NS POD PHASE KIND MISSING
+while read -r ns pod phase kind name; do
+  grep -qxF "$ns $kind $name" "$have" \
+    || printf "%-6s %-26s %-8s %-15s %s\n" "$ns" "$pod" "$phase" "$kind" "$name"
+done < "$refs"
+
+rm -f "$refs" "$have"
+```
+
+Here it is on the demo cluster, with everything from this post still in place.
+
+```
+NS     POD                        PHASE    KIND            MISSING
+demo   billing-8f54f94f4-zd9c2    Pending  Secret          billing-cert
+demo   billing-8f54f94f4-zd9c2    Pending  Secret          billing-db
+demo   exporter                   Running  ServiceAccount  exporter
+demo   invoices-5ddf6f9b66-h964m  Pending  Secret          invoices-db
+demo   orders-55dd6f9765-pspdp    Running  ServiceAccount  orders
+demo   settings                   Pending  ConfigMap       settings
+```
+
+The `Pending` rows are already broken. The `Running` rows are the ones that matter, because they look healthy and will fail at their next reschedule. None of the system pods in `kube-system` or `local-path-storage` produced a row, and `invoices-optional` was correctly left out.
+
+What it doesn't do:
+
+- It doesn't check that a **key** exists inside a Secret or ConfigMap. The docs say a missing key fails the pod at startup too.
+- It doesn't check **images**. That needs a call to your registry for each image, and how you do that depends on the registry.
+- It checks pods, not pod templates. A Deployment scaled to zero, or a CronJob, can refer to something that's gone and you won't know until it next runs.
+- It only checks names. A ServiceAccount deleted and recreated with the same name passes the script, but the docs say tokens bound to the old one are still rejected, because the API server checks the `uid` as well as the name.
+
+# What I'd Recommend
+
+Run a check like this **before** anything that replaces pods in bulk: a cluster upgrade, a node group rotation, a change of instance type. That's when months of quiet drift land in one afternoon, and it's much easier to fix three missing objects before the drain than during it.
+
+When you remove something a workload uses, remove the reference first, deploy, then delete the object. If you delete first, restart one pod straight away (`kubectl rollout restart deployment/<name>`). You learn the result in a minute rather than at the next upgrade.
+
+For images, treat a registry retention rule as a deletion policy pointed at production, and find out what it counts.
+
+# References
+
+[Admission Control in Kubernetes](https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/)
+
+[Managing Service Accounts | Kubernetes](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/)
+
+[Secrets | Kubernetes](https://kubernetes.io/docs/concepts/configuration/secret/)
+
+[ConfigMaps | Kubernetes](https://kubernetes.io/docs/concepts/configuration/configmap/)
+
+[Images: Image pull policy | Kubernetes](https://kubernetes.io/docs/concepts/containers/images/#image-pull-policy)
+
+[Local Registry | kind](https://kind.sigs.k8s.io/docs/user/local-registry/)
+
+[Build attestations | Docker Documentation](https://docs.docker.com/build/metadata/attestations/)
+
+[Why Kubernetes Rollouts Return 502s Behind an AWS Load Balancer](/kubernetes-rollouts-502s-aws-load-balancer)
