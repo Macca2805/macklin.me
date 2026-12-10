@@ -3,7 +3,7 @@ title: "My Most Boring Project Is My Most Valuable"
 slug: "my-most-boring-project"
 date: "2026-11-14"
 hero: "/images/my-most-boring-project-hero.jpg"
-description: "_14th November 2026 · 10 minute read_"
+description: "_14th November 2026 · 12 minute read_"
 type: "post"
 ---
 
@@ -59,6 +59,8 @@ Four days later every item in the file was waiting for a reply. Sessions read th
 
 Most of what's written about agents and "don't" rules worries about the opposite problem: an agent that ignores the rule. This one obeyed it perfectly. So the test I use now for any "don't do X" rule is: **if an agent obeys this perfectly, every time, what does it end up doing?** If the answer is "nothing", the rule needs a floor. Here, the floor is to ask again once an item has waited a day.
 
+Anthropic found the same shape from a different direction in [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/). They showed Claude a token budget that was too small for the work, as a countdown that nothing enforced. As it ran low, Claude "stopped and wrote hand-off notes that nothing picked up." It followed the limit faithfully, and the work stopped. Their advice is the same floor in other words: if an agent stops early, name the kinds of stops to avoid.
+
 # A Small Map Over a Large Archive
 
 The common advice right now is that less is more. Big instruction files make agents worse and cost more. [Geoffrey Huntley](https://ghuntley.com/ralph) keeps his agent's notes brief and throws its plans away often. My folder looks like the opposite: about 650 files and nearly three million words, and it only grows.
@@ -89,9 +91,9 @@ A single session is often wrong. It misreads a log, trusts a stale line, or gene
 
 Stanislav Zmiev's [The Bitter Lesson Ate Your AI Factory](https://zmievsa.org/posts/the-bitter-lesson-ate-your-ai-factory/) argues that every workflow we wrap around a model is a bet on its weakness, and the next model makes it useless. I think he's right, and I think it splits this folder in two.
 
-The rules are scaffolding. Both rules I got wrong were attempts to steer behaviour, and a better model needs fewer of them. My map will keep shrinking, and if the dream cycle's lessons stop earning their place, it will go too.
+The rules are scaffolding. Both rules I got wrong were attempts to steer behaviour, and a better model needs fewer of them. Anthropic has now measured this on its own product: for its latest models, Claude Code removed over 80% of its system prompt, including many fixed rules, "with no measurable loss on coding evaluations." My map will keep shrinking, and if the dream cycle's lessons stop earning their place, it will go too.
 
-The facts aren't. No model can work out from the code that a constant is hardcoded because the table behind it has hundreds of millions of rows, or what I decided last week and why. Sutton's bitter lesson says general methods like search beat hand built knowledge. So I give the model more to search, not more rules: every repository on one disk, and a growing archive of what actually happened.
+The facts aren't. No model can work out from the code that a constant is hardcoded because the table behind it has hundreds of millions of rows, or what I decided last week and why. Sutton's bitter lesson says general methods like search beat hand built knowledge. So I give the model more to search, not more rules: every repository on one disk, and a growing archive of what actually happened. Anthropic's advice for the rules you do keep points the same way: "say when they apply and why." The why is the part that lasts.
 
 If I had to keep one line from all of this: write down what the model can't know, not how it should think.
 
@@ -119,6 +121,8 @@ The only recommendation I will make is to take the time to learn and understand 
 [Ralph Wiggum as a "software engineer" | Geoffrey Huntley](https://ghuntley.com/ralph)
 
 [The Bitter Lesson Ate Your AI Factory | Stanislav Zmiev](https://zmievsa.org/posts/the-bitter-lesson-ate-your-ai-factory/)
+
+[Unhobbling agent harnesses | Anthropic](https://claude.dev/blog/unhobbling-agent-harnesses/)
 
 [The Bitter Lesson | Rich Sutton](http://www.incompleteideas.net/IncIdeas/BitterLesson.html)
 

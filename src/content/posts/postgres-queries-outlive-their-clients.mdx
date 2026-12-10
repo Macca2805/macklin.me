@@ -1,0 +1,545 @@
+---
+title: "Postgres Queries That Outlive Their Clients"
+slug: "postgres-queries-outlive-their-clients"
+date: "2026-12-07"
+hero: "/images/postgres-queries-outlive-their-clients-hero.jpg"
+description: "_7th December 2026 · 15 minute read_"
+type: "post"
+---
+
+
+> When the process that started a **PostgreSQL** query dies, the query usually keeps running. Killing the pod doesn't stop it, and neither does rolling back the deploy. This post reproduces that with a small **Go** program, measures what does stop a query and how quickly, and shows the shutdown code that ties a query to the request that started it.
+
+# Context
+
+This is a companion to [A Deadlock Postgres Can't See](/postgres-advisory-lock-deadlock). That post was about **Postgres** not being able to see a wait that happens inside the application. This one is about **Postgres** not being able to see that the application has gone.
+
+At work, a deploy put a slow query on a busy endpoint. Within a minute the database CPU was pinned. The liveness probe checked the database, so the probes started failing and **Kubernetes** started restarting pods. Database connections went from about 90 to about 600 as each new pod built a fresh connection pool. We rolled back, and nothing got better. The rollback replaced the pods, but it didn't touch the queries the old pods had started. Those kept running on the database, with nobody left to read the results.
+
+A few months later a different service had a smaller version of the same thing. A rollout killed a pod in the middle of a big bulk query, and that one query held the database for 23 minutes after the pod was gone.
+
+Both times I had a vague idea that "the database will notice the client is gone". It does, eventually. This post is about what "eventually" means.
+
+## Building Blocks
+
+- **PostgreSQL 17.12** (the `postgres:17` Docker image, on Linux arm64)
+- **Go 1.26.4**
+- **pgx v5.13.0** and **lib/pq v1.12.3**
+- **Docker 29**
+
+The database and every client run as containers on the same **Docker** network. That matters. When I kill a client, its socket is closed by a real **Linux** kernel, the same way it would be when **Kubernetes** kills a container.
+
+# Killing the Client
+
+Let's start a database.
+
+```bash
+$ docker network create pgq-net
+$ docker run -d --name pgq-db --network pgq-net -e POSTGRES_PASSWORD=pw postgres:17
+```
+
+We need a query that takes a while and keeps the CPU busy. A cross join of two `generate_series` calls does that, and `count(*)` means it sends nothing back until it's finished.
+
+```sql
+SELECT count(*) FROM generate_series(1, 60000) a, generate_series(1, 60000) b;
+```
+
+On its own, in `psql`, it takes about 59 seconds.
+
+```
+Time: 58715.551 ms (00:58.716)
+```
+
+The client is a small **Go** program that connects with `application_name=demo` and runs the query with `context.Background()`. Next to it runs a watcher, which polls `pg_stat_activity` every 100ms and prints a line whenever the `demo` backend changes state. After 3 seconds, the script sends the client `SIGKILL`.
+
+```bash
+$ docker kill -s KILL pgq-client
+```
+
+```
+### SIGKILL sent to client, query age 3.1s
+### watcher:
+  0.7s  pid=95 state=active wait_event=- (query running 0.1s)
+ 59.7s  backend gone (59.1s after the query started)
+```
+
+The client was dead at 3.1 seconds. The query ran for 59.1 seconds, which is exactly as long as it takes when someone is waiting for the answer. For the 56 seconds in between, `pg_stat_activity` showed it as `active`, with nothing to say the client was gone.
+
+What about `pg_sleep`? It spends its time waiting on a timer instead of using the CPU, so I wanted to check if it behaves differently.
+
+```
+### SIGKILL sent to client, query age 3.1s
+### watcher:
+  0.7s  pid=115 state=active wait_event=PgSleep (query running 0.1s)
+ 60.7s  backend gone (60.1s after the query started)
+```
+
+The same. `SELECT pg_sleep(60)` ran for all 60 seconds.
+
+Now let's change the query so it returns every row instead of counting them.
+
+```sql
+SELECT a FROM generate_series(1, 60000) a, generate_series(1, 60000) b;
+```
+
+```
+### SIGKILL sent to client, query age 3.0s
+### watcher:
+  0.7s  pid=127 state=active wait_event=- (query running 0.1s)
+  3.8s  backend gone (3.1s after the query started)
+```
+
+This one stopped straight away, and the **Postgres** log says why.
+
+```
+LOG:  could not send data to client: Connection reset by peer
+FATAL:  connection to client lost
+```
+
+The orphaned `count(*)` and `pg_sleep` queries left nothing in the log at all.
+
+# Why Doesn't Postgres Notice?
+
+Each connection has its own backend process, and that process only uses the socket when it has a reason to: to read the next command, or to send results. While it's busy running a query, it doesn't look at the socket.
+
+When the client is killed, its kernel closes the connection and sends a FIN (or a reset) to the database. That packet arrives. It sits in the database server's kernel, waiting for the backend to read or write. The `count(*)` backend has nothing to write until it has counted 3.6 billion rows, so it doesn't find out until then. The row-streaming query writes all the time, so its next write fails within milliseconds.
+
+The **Postgres** documentation says this directly: without connection checks, *"the server will detect the loss of the connection only at the next interaction with the socket, when it waits for, receives or sends data."*
+
+So the queries that outlive their clients are the ones that do a lot of work before sending anything: aggregates, sorts, big joins, `UPDATE` and `DELETE` without `RETURNING`, and anything that waits on a lock. In other words, the slow queries, which are the ones you most want to stop.
+
+```mermaid
+---
+config:
+  sequence:
+    mirrorActors: false
+---
+sequenceDiagram
+    participant C as Client
+    participant K as Database kernel
+    participant B as Backend
+    C->>B: SELECT count(*) ...
+    activate B
+    Note over B: counting, never reads the socket
+    Note over C: SIGKILL
+    C->>K: FIN
+    Note over K: waits in the socket
+    Note over B: still counting...
+    B->>K: result
+    K-->>B: connection is gone
+    deactivate B
+```
+
+# What Actually Stops It
+
+There are three things that stop a query when its client goes away. Each one stops it at a different point, and it's worth knowing all three.
+
+## Cancelling From the Client
+
+The **Postgres** protocol has a [cancel request](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-CANCELING-REQUESTS). The client opens a **second** connection and sends the backend's process ID and a secret key. **Postgres** then tells that backend to cancel the current query. It's the same thing `ctrl + c` does in `psql`.
+
+In **Go**, you get this by passing a context that gets cancelled. Here's the same `count(*)` with a 3 second `context.WithTimeout`, and no kill.
+
+With **lib/pq**:
+
+```
+### watcher:
+  0.7s  pid=140 state=active wait_event=- (query running 0.1s)
+  3.7s  backend gone (3.0s after the query started)
+### client:
+client: returned after 3.0s, err=pq: canceling statement due to user request (57014)
+```
+
+With **pgx**:
+
+```
+### watcher:
+  0.7s  pid=136 state=active wait_event=- (query running 0.1s)
+ 60.6s  backend gone (60.0s after the query started)
+### client:
+client: returned after 3.0s, err=timeout: context deadline exceeded
+```
+
+That second one surprised me. The client gave up at 3 seconds, and the query still ran for 60.
+
+The reason is in how **pgx** handles a cancelled context. By default, `pgconn` uses a `DeadlineContextWatcherHandler`. When the context is cancelled, it sets a deadline on the socket, so the read that is waiting for the result fails straight away. **pgx** then marks the connection as closed and calls `asyncClose`, which sends the cancel request and closes the socket **from a background goroutine**. The query call has already returned to you by then.
+
+My test client printed the error and exited, so the goroutine never got to send the cancel request. If the process lives a little longer, it works.
+
+```
+### watcher:
+  0.7s  pid=144 state=active wait_event=- (query running 0.0s)
+  3.7s  backend gone (3.0s after the query started)
+### client:
+client: returned after 3.0s, err=timeout: context deadline exceeded
+```
+
+`pgxpool` handles this better. When it destroys a connection, it waits up to 15 seconds for that background cleanup to finish. In my test, with `pgxpool` and a `pool.Close()` before exiting, the query stopped at 3.0 seconds. A long-running service won't usually hit this. A CLI, a cron job or a shutdown path that cancels and then exits straight away can.
+
+> ℹ️ Because **pgx** closes the connection, a cancelled query also costs you that connection. With a pool of one, the backend PID changed from `248` to `250` after a cancelled query. The cancel request itself is a short extra connection too. That's fine normally, but on an overloaded database every timeout means a new connection.
+
+Cancelling from the client is the best way to stop a query, because the client knows when it no longer wants the answer. It has one big limit: a client that has been killed can't send anything. `SIGKILL` doesn't give your program a chance to run code.
+
+## statement_timeout
+
+[`statement_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-STATEMENT-TIMEOUT) is a timer inside the backend. It doesn't care about the client at all, which is exactly what we want here. Let's set it on a role, so every connection that logs in as that role gets it.
+
+```sql
+CREATE ROLE app_st LOGIN PASSWORD 'pw';
+ALTER ROLE app_st SET statement_timeout = '5s';
+```
+
+Same query, killed at 2 seconds this time.
+
+```
+### SIGKILL sent to client, query age 2.0s
+### watcher:
+  0.8s  pid=158 state=active wait_event=- (query running 0.0s)
+  5.8s  backend gone (5.0s after the query started)
+```
+
+```
+ERROR:  canceling statement due to statement timeout
+```
+
+This is the only one of the three that works when nobody is watching: no client code and no network. It's the backstop.
+
+The cost is that it applies to everything on that role. A migration that builds an index, a backfill, or a report that really does take two minutes will fail too. I'd set it per application role (or per database), not server-wide. A statement that needs longer can raise it for itself with `SET LOCAL statement_timeout` inside a transaction. **Postgres 17** also added [`transaction_timeout`](https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-TRANSACTION-TIMEOUT), which limits a whole transaction instead of one statement.
+
+## client_connection_check_interval
+
+**Postgres 14** added [`client_connection_check_interval`](https://www.postgresql.org/docs/current/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL). While a query runs, the backend checks every so often if the kernel has seen the client close the connection, and stops the query if it has. That's the FIN from earlier, sitting in the socket.
+
+```sql
+CREATE ROLE app_cc LOGIN PASSWORD 'pw';
+ALTER ROLE app_cc SET client_connection_check_interval = '1s';
+```
+
+The `count(*)`, killed at 3 seconds:
+
+```
+### SIGKILL sent to client, query age 3.1s
+### watcher:
+  0.7s  pid=167 state=active wait_event=- (query running 0.1s)
+  4.7s  backend gone (4.0s after the query started)
+```
+
+And `pg_sleep(60)`, killed at 3 seconds:
+
+```
+### SIGKILL sent to client, query age 3.0s
+### watcher:
+  0.7s  pid=176 state=active wait_event=PgSleep (query running 0.1s)
+  4.7s  backend gone (4.0s after the query started)
+```
+
+```
+FATAL:  connection to client lost
+```
+
+Both stopped within one interval of the kill. Unlike `statement_timeout`, it doesn't touch queries whose client is still there, so a two minute report with a live client runs to the end.
+
+> ❗ **Warning:** This only works on some platforms. In **Postgres 14** it needs the non-standard `POLLRDHUP` flag to `poll`, which in practice means **Linux**. From **Postgres 15** the docs say it works on **Linux**, **macOS**, illumos and the BSDs, and on no other systems. If you use a managed database, check that you're allowed to set it.
+
+### When No FIN Arrives
+
+`client_connection_check_interval` asks the kernel "has this connection been closed?". When a process is killed, its kernel says so straight away. When a whole node disappears, or the network between the client and the database breaks, nothing is sent at all.
+
+To test this, I disconnected the client container from the network and **then** killed it, so the FIN could never arrive. Same role, same 1 second check.
+
+```
+### client cut off from the network, then SIGKILL, at ~3s
+### watcher:
+  0.7s  pid=193 state=active wait_event=- (query running 0.1s)
+ 61.9s  pid=193 state=idle wait_event=ClientRead (query running 61.2s)
+ 79.0s  backend gone (78.3s after the query started)
+```
+
+The query ran to the end. Then the backend sent the result into a connection nobody was reading and sat `idle` in `ClientRead`. It went away at 79 seconds only because I ran `pg_terminate_backend`. Left alone, it would have stayed until the kernel gave up on the connection.
+
+This is where TCP keepalives come in. With keepalives on, the kernel sends a small probe when the connection has been quiet for a while, and marks the connection dead if nothing answers. The **Linux** default is to wait 7200 seconds (two hours) before the first probe. **Postgres** lets you set this per role with `tcp_keepalives_idle`, `tcp_keepalives_interval` and `tcp_keepalives_count`.
+
+```sql
+ALTER ROLE app_ka SET client_connection_check_interval = '1s';
+ALTER ROLE app_ka SET tcp_keepalives_idle = 5;
+ALTER ROLE app_ka SET tcp_keepalives_interval = 1;
+ALTER ROLE app_ka SET tcp_keepalives_count = 3;
+```
+
+```
+### client cut off from the network, then SIGKILL, at ~3s
+### watcher:
+  0.7s  pid=219 state=active wait_event=- (query running 0.1s)
+  9.7s  backend gone (9.0s after the query started)
+```
+
+5 seconds of quiet, 3 failed probes 1 second apart, then the next check: 9 seconds. Those numbers are much too low for real use. They're here to make the test quick. The point is that the check interval can only act on what the kernel knows, and the keepalive settings decide how fast the kernel knows.
+
+## Side by Side
+
+All runs use the same 59 second `count(*)`, with the client killed or cut off at about 3 seconds. The times are when the backend left `pg_stat_activity`, measured from the start of the query.
+
+| | Nothing set | `statement_timeout` 5s | Check interval 1s | Check interval 1s + keepalives |
+|---|---|---|---|---|
+| Client killed | 59.1s | 5.0s | 4.0s | 4.0s |
+| Network cut, then client killed | 78.4s (idle, until I terminated it) | 13.3s (idle, until I terminated it) | 78.3s (idle, until I terminated it) | 9.0s |
+
+For comparison, a client that is still alive and cancels its context stops the query at 3.0 seconds without any of these settings.
+
+Look at the `statement_timeout` result with the network cut. The query stopped at 5 seconds, so the CPU was free, but the backend then sat `idle` in `ClientRead`, holding a connection slot, until I terminated it. [`idle_session_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-IDLE-SESSION-TIMEOUT) (**Postgres 14** and later) closes that too. With it set to 10 seconds on the same role, the backend went away at 15.1 seconds. It also closes healthy idle connections in your pool, so set it longer than the pool's own idle limit.
+
+# The Go Server Side
+
+In a **Go** HTTP service, the context we pass to the query is usually `r.Context()`. So the question becomes: when does `r.Context()` get cancelled? The [docs](https://pkg.go.dev/net/http#Request.Context) say *"when the client's connection closes, the request is canceled (with HTTP/2), or when the ServeHTTP method returns."*
+
+That list doesn't include "when the server shuts down", and it doesn't include `WriteTimeout`.
+
+```go
+func main() {
+	started := make(chan struct{})
+	srv := &http.Server{
+		WriteTimeout: 1 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			select {
+			case <-r.Context().Done():
+				logf("handler: context cancelled: %v", r.Context().Err())
+			case <-time.After(5 * time.Second):
+				logf("handler: work finished, context error is %v", r.Context().Err())
+			}
+		}),
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	go srv.Serve(ln)
+	go http.Get("http://" + ln.Addr().String())
+
+	<-started
+	logf("request is in the handler, calling Shutdown with a 2s deadline")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	logf("Shutdown returned: %v", srv.Shutdown(ctx))
+
+	time.Sleep(4 * time.Second)
+}
+
+// Output:
+//  0.0s  request is in the handler, calling Shutdown with a 2s deadline
+//  2.0s  Shutdown returned: context deadline exceeded
+//  5.0s  handler: work finished, context error is <nil>
+```
+
+[Run in Go Playground ↗](https://go.dev/play/p/MBW8fS1oSEJ)
+
+`Shutdown` gave up at 2 seconds and returned. The handler kept going, and its context was never cancelled. The 1 second `WriteTimeout` passed too, and that didn't cancel the context either. It only sets a deadline on writes to the connection, so the handler finds out when it tries to write the response, after the work is done.
+
+`Shutdown` with `context.Background()` is worse. It waits for the handler with no limit, the handler waits for the query, and the pod's grace period runs out. Then the kubelet sends `SIGKILL`, and we're back at the start of this post.
+
+## What About srv.Close()?
+
+`srv.Close()` closes every connection. In my test that cancelled a `GET` handler's context straight away, but not a `POST` handler that hadn't read its body.
+
+```
+ 0.0s  calling Close
+ 0.0s  GET handler: context cancelled: context canceled
+ 3.0s  POST handler: work finished, context error is <nil>
+```
+
+[Run in Go Playground ↗](https://go.dev/play/p/IH3TBZz2MYr)
+
+For **HTTP/1.1**, the server notices a closed connection with a background read, and it only starts that read once the request body has been read to the end. A bulk `POST` endpoint that's still busy with a body it hasn't fully read won't be cancelled. I'd rather not depend on that detail.
+
+## Tying the Query to the Request
+
+Two small changes make the query's lifetime match the request's.
+
+First, give every request a deadline. A short middleware does it.
+
+```go
+func withTimeout(d time.Duration, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), d)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+`http.TimeoutHandler` also cancels the handler's context at its limit, but it buffers the whole response and answers 503, and it doesn't support `http.Flusher`. For most JSON APIs the middleware above is simpler.
+
+Second, give the server a base context that **you** can cancel, and cancel it when the drain time is up.
+
+```go
+func runFixed(h http.Handler) {
+	baseCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+
+	srv := &http.Server{
+		Addr:        ":8080",
+		Handler:     h,
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
+	}
+	go srv.ListenAndServe()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+
+	log.Print("SIGTERM, draining for 2s")
+	drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := srv.Shutdown(drainCtx)
+	if errors.Is(err, context.DeadlineExceeded) {
+		log.Print("drain timed out, cancelling requests still running")
+		cancelRequests()
+		waitCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		err = srv.Shutdown(waitCtx)
+	}
+	log.Printf("Shutdown returned: %v", err)
+}
+```
+
+Every `r.Context()` is derived from `BaseContext`, so cancelling it cancels every request still running. The second `Shutdown` call waits a moment for those handlers to return. After this, close the database pool, so **pgx** gets to send its cancel requests before the process exits.
+
+Let's test it the way **Kubernetes** would. The server runs the `count(*)` in a handler with `r.Context()`. A request comes in, and 3 seconds later `docker stop -t 5` sends `SIGTERM`, then `SIGKILL` 5 seconds after that, like a pod with a 5 second grace period.
+
+With a plain `srv.Shutdown(context.Background())`:
+
+```
+### server:
+2026/12/07 13:28:59 SIGTERM, calling Shutdown
+### watcher:
+  0.3s  pid=238 state=active wait_event=- (query running 0.1s)
+ 59.4s  backend gone (59.1s after the query started)
+```
+
+With `runFixed`:
+
+```
+### server:
+2026/12/07 13:30:00 SIGTERM, draining for 2s
+2026/12/07 13:30:02 drain timed out, cancelling requests still running
+2026/12/07 13:30:02 handler returned: n=0 err=context canceled
+2026/12/07 13:30:02 Shutdown returned: <nil>
+2026/12/07 13:30:02 closing pool
+### watcher:
+  0.2s  pid=242 state=active wait_event=- (query running 0.1s)
+  5.3s  backend gone (5.2s after the query started)
+```
+
+And with only the `withTimeout` middleware set to 4 seconds, the query stopped at 4.0 seconds, before the shutdown even started.
+
+The drain time, the wait after cancelling, and anything else your shutdown does all have to fit inside the pod's `terminationGracePeriodSeconds`. If they don't, `SIGKILL` arrives first and none of this code runs.
+
+# Why Restarts Make It Worse
+
+Now put this back into the incident from the start. A liveness probe that pings the database is fine until the database is slow. Then every probe fails at once, and the kubelet restarts every container. Restarting doesn't help the database, for all the reasons above. The times in this chart are made up to show the shape.
+
+```mermaid
+gantt
+    dateFormat mm:ss
+    axisFormat %M:%S
+    section Pod A
+    Serving                        :a1, 00:00, 01:00
+    Killed by liveness probe       :milestone, a2, 01:00, 0s
+    section Pod A queries
+    Orphaned, still running        :crit, aq, 00:10, 05:00
+    section Pod A (restarted)
+    New pool, same slow queries    :b1, 01:10, 02:00
+    Killed again                   :milestone, b2, 02:00, 0s
+    section Pod A (restarted) queries
+    Orphaned, still running        :crit, bq, 01:15, 05:00
+    section Rollback
+    New pods, old queries remain   :r1, 03:00, 05:00
+```
+
+Each restart leaves its queries behind and opens a new pool, which starts new queries on a database that's already full. Connections climb, CPU stays pinned, and the rollback lands on top of a database still busy with work from pods that no longer exist. That's why the rollback looked like it did nothing.
+
+Our case had one more thing making it worse. An earlier change had dropped the pool's size limits, so every restart could open as many connections as it wanted. Keep a cap on every pool.
+
+I wrote about probes and rollouts in more detail in [Why Kubernetes Rollouts Return 502s Behind an AWS Load Balancer](/kubernetes-rollouts-502s-aws-load-balancer). The short version for this post: a liveness probe should check that the process is alive, not that the database is. Readiness is where a dependency check belongs, if anywhere.
+
+# The Emergency Lever
+
+When it's already happening, you can stop queries by hand. Find the long ones first.
+
+```sql
+SELECT pid,
+       usename,
+       client_addr,
+       now() - query_start AS running_for,
+       left(query, 40) AS query
+FROM pg_stat_activity
+WHERE state = 'active'
+  AND backend_type = 'client backend'
+  AND now() - query_start > interval '5 seconds'
+ORDER BY query_start;
+```
+
+```
+ pid | usename  | client_addr |   running_for   |                  query
+-----+----------+-------------+-----------------+------------------------------------------
+ 255 | postgres | 10.200.12.3 | 00:00:10.151443 | SELECT count(*) FROM generate_series(1,
+```
+
+This is the orphaned query from a killed client. Nothing in this view says the client is gone. The clue is `client_addr`: if no running pod has that IP, the client is dead.
+
+```sql
+SELECT pg_cancel_backend(255);
+```
+
+```
+ pg_cancel_backend
+-------------------
+ t
+```
+
+`pg_cancel_backend` cancels the current query, the same as a cancel request. For an orphan, the backend then tries to send the error to its client, finds the connection gone, and exits. Half a second later, it had gone from `pg_stat_activity`. If a backend doesn't respond to a cancel, `pg_terminate_backend(pid)` ends the whole session.
+
+> ❗ **Warning:** Look at the list before you cancel everything in it. A filter on `now() - query_start` alone will also match your migrations, a `VACUUM` someone is running by hand, and replication.
+
+# What I'd Do Now
+
+For a **Go** service on **Postgres**, I'd do all of these, because each one covers a gap the others leave.
+
+- Pass `r.Context()` (or a context derived from it) to every query, and give each request a deadline.
+- Cancel the base context when the shutdown drain time runs out, then close the pool before exiting.
+- Set `statement_timeout` on the application's role. It's the only one that works when the client is gone and the network is gone too.
+- On **Postgres 14** or later, on a supported platform, set `client_connection_check_interval` and shorter TCP keepalives. They stop orphans quickly without limiting queries that still have a client.
+- Don't check the database in a liveness probe.
+
+I used to assume the database would notice when a client was gone. It does notice, but only the next time it reads from or writes to that client, and for a slow query that can be a long time away.
+
+# References
+
+[client_connection_check_interval | PostgreSQL Documentation](https://www.postgresql.org/docs/current/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL)
+
+[client_connection_check_interval (version 14) | PostgreSQL Documentation](https://www.postgresql.org/docs/14/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL)
+
+[statement_timeout | PostgreSQL Documentation](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-STATEMENT-TIMEOUT)
+
+[transaction_timeout | PostgreSQL Documentation](https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-TRANSACTION-TIMEOUT)
+
+[tcp_keepalives_idle | PostgreSQL Documentation](https://www.postgresql.org/docs/current/runtime-config-connection.html#GUC-TCP-KEEPALIVES-IDLE)
+
+[Canceling Requests in Progress | PostgreSQL Documentation](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-CANCELING-REQUESTS)
+
+[Server Signaling Functions | PostgreSQL Documentation](https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADMIN-SIGNAL)
+
+[pg_stat_activity | PostgreSQL Documentation](https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-ACTIVITY-VIEW)
+
+[http.Server.Shutdown | Go Documentation](https://pkg.go.dev/net/http#Server.Shutdown)
+
+[http.Request.Context | Go Documentation](https://pkg.go.dev/net/http#Request.Context)
+
+[http.TimeoutHandler | Go Documentation](https://pkg.go.dev/net/http#TimeoutHandler)
+
+[pgconn.DeadlineContextWatcherHandler | pgx Documentation](https://pkg.go.dev/github.com/jackc/pgx/v5/pgconn#DeadlineContextWatcherHandler)
+
+[Container probes | Kubernetes Documentation](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#container-probes)
+
+[Pod termination | Kubernetes Documentation](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination)
