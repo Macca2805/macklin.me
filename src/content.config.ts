@@ -22,6 +22,7 @@ const talks = defineCollection({
     hero: z.string().optional(),
     description: z.string().optional(),
     slides: z.string().optional(),
+    events: z.array(z.string()).optional(),
     type: z.string().optional(),
   }),
 });

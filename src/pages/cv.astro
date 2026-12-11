@@ -13,9 +13,11 @@ const jobs = experience.map(exp => ({
 
 const talks = (await getCollection('talks'))
   .map(talk => {
-    const [when, ...rest] = (talk.data.description ?? '').split(' · ');
-    const where = rest.filter(part => !part.startsWith('[')).join(' · ');
-    return { title: talk.data.title, slug: talk.data.slug, when, where, sortKey: new Date(`1 ${when}`).getTime() || 0 };
+    const when = (talk.data.description ?? '').split(' · ')[0];
+    const events = talk.data.events ?? [];
+    const years = events.map(e => Number(e.match(/\d{4}$/)?.[0])).filter(Boolean);
+    const sortKey = years.length ? new Date(`31 December ${Math.max(...years)}`).getTime() : new Date(`1 ${when}`).getTime() || 0;
+    return { title: talk.data.title, slug: talk.data.slug, detail: events.length ? events.join(', ') : when, sortKey };
   })
   .sort((a, b) => b.sortKey - a.sortKey);
 
@@ -76,7 +78,7 @@ const skills = [
       <h2 class="cv-heading">Speaking</h2>
       <ul class="cv-list">
         {talks.map(talk => (
-          <li><a href={`/${talk.slug}`}>{talk.title}</a><span class="cv-dates">{[talk.where, talk.when].filter(Boolean).join(' · ')}</span></li>
+          <li><a href={`/${talk.slug}`}>{talk.title}</a><span class="cv-dates">{talk.detail}</span></li>
         ))}
       </ul>
     </section>
