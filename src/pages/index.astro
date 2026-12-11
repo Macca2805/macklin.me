@@ -44,21 +44,25 @@ const experience = [
     logo: '/images/exp-logo-7.png',
     company: 'WeMoney',
     roles: 'Principal Engineer (May 2023 – Present)',
+    summary: "I joined WeMoney in 2023 and rebuilt its cloud platform. I moved our bank-data environment onto Kubernetes, put all infrastructure under code, cut our databases from 22 to fewer than 8, and set up incident response, on-call and a technical review process the team still uses. I took technical ownership of our Consumer Data Right obligations, led the integration of a second open banking provider, and built the data platform behind the company's daily revenue reporting. I designed and built the backend for BrightMatch, our loan-matching product, and took it from launch in November 2024 to six lending partners by the end of 2025. It uses machine learning models to route each applicant to the lender with the highest chance of approval. In 2026 I designed and built WeMoney Connect, which lets lenders collect an applicant's bank data with consent instead of screen scraping. It reached production in about two weeks and now has around 20 broker and lender partners. I also changed how the team builds software: our engineers now write all code with agents, on a reference architecture and scaffold that raised test coverage significantly. Automated code review cut lead time by 75%, and our rate of change has grown by 600%.",
   },
   {
     logo: '/images/exp-logo-8.png',
     company: 'Virtual Gaming Worlds',
     roles: 'Engineering Manager (March 2021 – March 2023)\nSenior Software Engineer (Jun 2019 – March 2021)\nSoftware Engineer (May 2018 – Jun 2019)',
+    summary: "I joined VGW in 2018 and was a founding member of two of its platform teams. I started on the back-office team, where I introduced event sourcing and hexagonal architecture. I then became the first engineer on the central payments platform, which we built from the ground up to be event sourced and highly reliable; it grew to process more than US$10 billion in payments a year. Later, as Engineering Manager, I founded the marketing technology team and led up to six engineers while also designing and building its central data platform. The platform processes more than 3 million events a minute and uses them to drive player retention.",
   },
   {
     logo: '/images/exp-logo-9.png',
     company: 'Cash Converters',
     roles: 'Software Developer (September 2016 – May 2018)',
+    summary: "At Cash Converters I first built lending tools for in-store personal loans and car loans. I then joined the team that rebuilt the online lending platform. It collected each applicant's bank transactions through bank-data aggregation, sorted them into categories and worked out income and expenses to support the lending decision.",
   },
   {
     logo: '/images/exp-logo-10.png',
     company: 'NEC Australia',
     roles: 'Software Developer (September 2012 – September 2016)',
+    summary: "NEC is a consultancy, so I worked across several client projects. For the Department of Water, I designed and built an online platform for applications to use groundwater. It replaced paper forms and is in use across Western Australia. I also worked on the team that supported St John Ambulance as it rolled out iPads to paramedics in ambulances across the state, a project Apple featured as a case study.",
   },
 ];
 ---
@@ -73,8 +77,10 @@ const experience = [
   <h1 class="home-name">Macklin Hartley</h1>
 
   <div class="home-bio">
-    <p>I work with organisations to turn ideas into resilient software by aligning clear goals with thoughtful architecture, lightweight processes and supportive teams. My focus is on understanding how information flows through a system, weighing trade-offs against the right capabilities and untangling the social and technical constraints that often decide a project's success.</p>
-    <p>As generative AI accelerates routine coding, I help teams climb the abstraction ladder, using AI as leverage while we concentrate on problem framing, capability design and continuous learning. I thrive in small, autonomous teams that value outcomes over outputs, and I'm most motivated when solving meaningful problems alongside people I respect and admire.</p>
+    <p>I'm a Principal Engineer at WeMoney in Perth, where I build the platforms behind our lending products. Right now that's WeMoney Connect, which lets lenders and brokers see an applicant's bank data with their consent, instead of asking for screenshots and PDFs.</p>
+    <p>The world now writes all of its code with agents. That has changed my job more than any framework ever did: less time typing, more time deciding what is worth building, how the pieces fit together and how we will know it works. The skills that matter most are the old ones: framing the problem clearly, choosing boring technology and writing tests you can trust.</p>
+    <p>Before WeMoney I spent five years at VGW, where I helped build a payments platform from scratch and later led a team as an Engineering Manager. In every role I have cared about the same things: systems that stay up, designs that stay simple, and small teams that trust each other.</p>
+    <p>I write about the bugs that took me too long to find, mostly in Go, Postgres and Kubernetes, and I speak at conferences in Australia and overseas. If you're working on something interesting, or just want to talk about any of this, send me an email.</p>
     <p class="bio-links">
       <a href="mailto:macklin@outlook.com">Email</a> · 
       <a href="https://github.com/macca2805" target="_blank" rel="noopener">Github</a> · 
@@ -128,6 +134,7 @@ const experience = [
         <div class="exp-details">
           <div class="exp-company">{exp.company}</div>
           <div class="exp-roles">{exp.roles}</div>
+          {exp.summary && <p class="exp-summary">{exp.summary}</p>}
         </div>
       </div>
     ))}

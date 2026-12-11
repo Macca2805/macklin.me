@@ -243,6 +243,12 @@ body {
   white-space: pre-line;
 }
 
+.exp-summary {
+  font-size: 0.875rem;
+  line-height: 1.6;
+  margin: 0.5rem 0 0;
+}
+
 /* Volunteering */
 .vol-list {
   display: flex;
