@@ -44,6 +44,7 @@ const experience = [
     logo: '/images/exp-logo-7.png',
     company: 'WeMoney',
     roles: 'Principal Engineer (May 2023 – Present)',
+    summary: "I joined WeMoney in 2023 and rebuilt its cloud platform. I moved our bank-data environment onto Kubernetes, put all infrastructure under code, cut our databases from 22 to fewer than 8, and set up incident response, on-call and a technical review process the team still uses. I took technical ownership of our Consumer Data Right obligations, led the integration of a second open banking provider, and built the data platform behind the company's daily revenue reporting, accurate to within 1%. I designed and built the backend for BrightMatch, our loan-matching product, and took it from launch in November 2024 to six lending partners by the end of 2025. It uses machine learning models to route each applicant to the lender with the highest chance of approval. In 2026 I designed and built WeMoney Connect, which lets lenders collect an applicant's bank data with consent instead of screen scraping. It reached production in about two weeks and now has around 20 broker and lender partners. I also changed how the team builds software: our engineers now write all code with agents, on a reference architecture and scaffold that raised test coverage significantly. Automated code review cut lead time by 75%, and our rate of change has grown by 600%.",
   },
   {
     logo: '/images/exp-logo-8.png',
@@ -128,6 +129,7 @@ const experience = [
         <div class="exp-details">
           <div class="exp-company">{exp.company}</div>
           <div class="exp-roles">{exp.roles}</div>
+          {exp.summary && <p class="exp-summary">{exp.summary}</p>}
         </div>
       </div>
     ))}
