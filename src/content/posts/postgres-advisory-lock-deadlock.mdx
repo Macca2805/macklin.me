@@ -140,9 +140,7 @@ Let's ask **Postgres** what everyone is doing, from a fourth tab.
 SELECT pid, state, wait_event_type, wait_event, query
 FROM pg_stat_activity
 WHERE backend_type = 'client backend' AND pid <> pg_backend_pid();
-```
 
-```
  pid | state  | wait_event_type | wait_event |                  query
 -----+--------+-----------------+------------+-----------------------------------------
   86 | idle   | Client          | ClientRead | SELECT pg_advisory_lock(42);
