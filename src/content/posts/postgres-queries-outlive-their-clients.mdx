@@ -54,9 +54,7 @@ The client is a small **Go** program that connects with `application_name=demo` 
 
 ```bash
 $ docker kill -s KILL pgq-client
-```
 
-```
 ### SIGKILL sent to client, query age 3.1s
 ### watcher:
   0.7s  pid=95 state=active wait_event=- (query running 0.1s)
@@ -80,9 +78,7 @@ Now let's change the query so it returns every row instead of counting them.
 
 ```sql
 SELECT a FROM generate_series(1, 60000) a, generate_series(1, 60000) b;
-```
 
-```
 ### SIGKILL sent to client, query age 3.0s
 ### watcher:
   0.7s  pid=127 state=active wait_event=- (query running 0.1s)
@@ -196,9 +192,7 @@ Same query, killed at 2 seconds this time.
 ### watcher:
   0.8s  pid=158 state=active wait_event=- (query running 0.0s)
   5.8s  backend gone (5.0s after the query started)
-```
 
-```
 ERROR:  canceling statement due to statement timeout
 ```
 
@@ -231,9 +225,7 @@ And `pg_sleep(60)`, killed at 3 seconds:
 ### watcher:
   0.7s  pid=176 state=active wait_event=PgSleep (query running 0.1s)
   4.7s  backend gone (4.0s after the query started)
-```
 
-```
 FATAL:  connection to client lost
 ```
 
@@ -264,9 +256,7 @@ ALTER ROLE app_ka SET client_connection_check_interval = '1s';
 ALTER ROLE app_ka SET tcp_keepalives_idle = 5;
 ALTER ROLE app_ka SET tcp_keepalives_interval = 1;
 ALTER ROLE app_ka SET tcp_keepalives_count = 3;
-```
 
-```
 ### client cut off from the network, then SIGKILL, at ~3s
 ### watcher:
   0.7s  pid=219 state=active wait_event=- (query running 0.1s)
@@ -478,9 +468,7 @@ WHERE state = 'active'
   AND backend_type = 'client backend'
   AND now() - query_start > interval '5 seconds'
 ORDER BY query_start;
-```
 
-```
  pid | usename  | client_addr |   running_for   |                  query
 -----+----------+-------------+-----------------+------------------------------------------
  255 | postgres | 10.200.12.3 | 00:00:10.151443 | SELECT count(*) FROM generate_series(1,
@@ -490,9 +478,7 @@ This is the orphaned query from a killed client. Nothing in this view says the c
 
 ```sql
 SELECT pg_cancel_backend(255);
-```
 
-```
  pg_cancel_backend
 -------------------
  t
