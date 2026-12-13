@@ -78,9 +78,7 @@ func TestSaveOrder(t *testing.T) {
 		})
 	}
 }
-```
 
-```bash
 $ go test ./nested -count=1 -timeout 15s
 GOMAXPROCS=18 MaxConns=18
 after 3s: total=18 acquired=18 idle=0 acquires=19
@@ -174,9 +172,7 @@ func updateTotals(ctx context.Context, tx pgx.Tx, id int) error {
 	_, err := tx.Exec(ctx, "insert into order_totals (id, total) values ($1, 1)", id)
 	return err
 }
-```
 
-```bash
 $ go test ./fixed -count=1 -parallel 64
 ok  	example.com/pooltraps/fixed	0.321s
 ```
@@ -344,9 +340,7 @@ Setting **database/sql**'s limits to match the pool means it acquires each conne
 db := sql.OpenDB(stdlib.GetPoolConnector(pool))
 db.SetMaxOpenConns(int(pool.Config().MaxConns))
 db.SetMaxIdleConns(int(pool.Config().MaxConns))
-```
 
-```
 GetPoolConnector, MaxOpenConns = MaxIdleConns = MaxConns, MaxConns=4
 queries per request:   48
 acquires per request:  0.0
