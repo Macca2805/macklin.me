@@ -1,9 +1,9 @@
 ---
 title: "Postgres Queries That Outlive Their Clients"
 slug: "postgres-queries-outlive-their-clients"
-date: "2026-12-07"
+date: "2026-11-14"
 hero: "/images/postgres-queries-outlive-their-clients-hero.jpg"
-description: "_7th December 2026 · 15 minute read_"
+description: "_14th November 2026 · 15 minute read_"
 type: "post"
 ---
 
@@ -401,7 +401,7 @@ With a plain `srv.Shutdown(context.Background())`:
 
 ```
 ### server:
-2026/12/07 13:28:59 SIGTERM, calling Shutdown
+13:28:59 SIGTERM, calling Shutdown
 ### watcher:
   0.3s  pid=238 state=active wait_event=- (query running 0.1s)
  59.4s  backend gone (59.1s after the query started)
@@ -411,11 +411,11 @@ With `runFixed`:
 
 ```
 ### server:
-2026/12/07 13:30:00 SIGTERM, draining for 2s
-2026/12/07 13:30:02 drain timed out, cancelling requests still running
-2026/12/07 13:30:02 handler returned: n=0 err=context canceled
-2026/12/07 13:30:02 Shutdown returned: <nil>
-2026/12/07 13:30:02 closing pool
+13:30:00 SIGTERM, draining for 2s
+13:30:02 drain timed out, cancelling requests still running
+13:30:02 handler returned: n=0 err=context canceled
+13:30:02 Shutdown returned: <nil>
+13:30:02 closing pool
 ### watcher:
   0.2s  pid=242 state=active wait_event=- (query running 0.1s)
   5.3s  backend gone (5.2s after the query started)
