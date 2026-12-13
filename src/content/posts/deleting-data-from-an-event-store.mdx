@@ -1,0 +1,548 @@
+---
+title: "Deleting Personal Data From an Event Store"
+slug: "deleting-data-from-an-event-store"
+date: "2026-12-13"
+hero: "/images/deleting-data-from-an-event-store-hero.jpg"
+description: "_13th December 2026 · 19 minute read_"
+type: "post"
+---
+
+
+> An event store is append-only, until someone's personal data has to go. This post compares five ways to remove it from a **PostgreSQL** event store: rewrite the payload in place, delete and re-insert the stream, delete the stream, encrypt and throw away the key, or keep the data out of events. Each one is run with a small **Go** program, and the post follows what each does to the readers, read models, copies and side effects downstream.
+
+# Context
+
+An event store keeps every change as a row that is never changed. That is the point of it. You can rebuild any read model from the log, and you can always answer "what happened, and when".
+
+Personal data breaks the rule. A retention period ends, or a person asks you to delete what you hold about them. Privacy law gives them that right in many places (the GDPR's [right to erasure](https://gdpr-info.eu/art-17-gdpr/) is the best known example, and it says *"without undue delay"*). Now you have to remove a name and a date of birth from events that were designed never to change.
+
+At work we had to do this for identity details: a person's name, date of birth and addresses, kept on a session's event stream to verify who they are. After a set period those fields must go, but the rest of the event (the check passed, which method, when) must stay. We picked delete and re-insert. This post is about why, what the other choices cost, and what a removal does to everything that reads the store.
+
+## Building Blocks
+
+- **PostgreSQL 17.12** (the `postgres:17` Docker image, on Linux arm64)
+- **Go 1.26.4**
+- **pgx v5.13.0**
+- **Docker 29**
+
+# The Event Store
+
+This is the table, close to the one we run in production.
+
+```sql
+CREATE TABLE events (
+  position    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  stream_type text        NOT NULL,
+  stream_id   text        NOT NULL,
+  version     int         NOT NULL,
+  event_type  text        NOT NULL,
+  timestamp   timestamptz NOT NULL DEFAULT now(),
+  payload     jsonb       NOT NULL,
+  UNIQUE (stream_type, stream_id, version)
+);
+```
+
+There are two numbers on each event, and they do different jobs.
+
+- **`version`** counts events inside one stream: 1, 2, 3. The unique constraint on `(stream_type, stream_id, version)` is the optimistic concurrency check. Two writers that both loaded a stream at version 2 both try to write version 3, and the second one fails.
+- **`position`** counts events across the whole store. A reader that wants "everything that happened since I last looked" keeps the last position it handled (its bookmark) and asks for `position > bookmark`.
+
+Every write takes one global advisory lock first. We'll come back to why.
+
+```go
+tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey)
+```
+
+The demo store has two streams, `person-1` (Alice, who registers and then changes her email) and `person-2` (Bob). Three readers follow the store by bookmark:
+
+- **copy (append)** copies every event it sees into another table. This is the naive version of a warehouse feed or an export.
+- **copy (upsert)** does the same, but keyed on `(stream_type, stream_id, version)`, and replaces a row it has seen before.
+- **person_view** is a read model: one row per person, with their current name and email.
+
+The erasure removes `name` and `email` from Alice's payloads and adds `"erased": true`. Everything else stays.
+
+# Option 1: Rewrite the Payload in Place
+
+The obvious way is an `UPDATE`.
+
+```sql
+UPDATE events SET payload = $1 WHERE position = $2;
+```
+
+Here is the store before and after, and what the readers do next.
+
+```bash
+$ go run ./cmd/bookmark update
+
+### events before
+  1  person-1  1  Registered    2025-01-01  {"email":"alice@example.com","name":"Alice Smith","plan":"free"}
+  2  person-1  2  EmailChanged  2025-03-01  {"email":"alice@work.example"}
+  3  person-2  1  Registered    2025-06-01  {"email":"bob@example.com","name":"Bob Jones","plan":"pro"}
+### events after update
+  1  person-1  1  Registered    2025-01-01  {"erased":true,"plan":"free"}
+  2  person-1  2  EmailChanged  2025-03-01  {"erased":true}
+  3  person-2  1  Registered    2025-06-01  {"email":"bob@example.com","name":"Bob Jones","plan":"pro"}
+copy (append)  bookmark 3 -> 3, 0 new events
+copy (upsert)  bookmark 3 -> 3, 0 new events
+person_view    bookmark 3 -> 3, 0 new events
+### copy (append), person-1
+  1  1  Alice Smith  alice@example.com
+  2  2  -            alice@work.example
+### person_view
+  person-1  Alice Smith  alice@work.example
+  person-2  Bob Jones    bob@example.com
+```
+
+The events table is clean. Every reader still holds Alice's name and email, and none of them will ever find out. Their bookmark is at 3, the changed rows are at 1 and 2, and `position > 3` doesn't include them.
+
+That is the main problem with an in-place update: **it is invisible to anything that reads by position**. You would have to find every copy and clean it by hand, and the next copy someone adds won't be on your list.
+
+There is a second, smaller problem. Our application role has `SELECT`, `INSERT` and `DELETE` on `events`, and no `UPDATE`. That is a cheap way to make "append-only" true in the database and not only in the code. An in-place rewrite needs that grant, for every caller of that role.
+
+# Option 2: Delete and Re-insert
+
+The rewrite we chose deletes every row of the stream and inserts it again, in one transaction, under the same global lock as every other write. Each row keeps its `version`, `event_type`, `timestamp` and metadata. Only the payload changes, and the row gets a new `position`.
+
+```go
+func (s Store) Rewrite(ctx context.Context, stream string, rewrite func(Stored) map[string]any) error {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, Lock); err != nil {
+		return err
+	}
+
+	stored, err := ReadStream(ctx, tx, stream)
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM events WHERE stream_type = 'person' AND stream_id = $1`, stream); err != nil {
+		return err
+	}
+
+	for _, e := range stored {
+		payload, _ := json.Marshal(rewrite(e))
+		_, err := tx.Exec(ctx,
+			`INSERT INTO events (stream_type, stream_id, version, event_type, timestamp, payload)
+			 VALUES ('person', $1, $2, $3, $4, $5)`,
+			stream, e.Version, e.Type, e.Timestamp, payload)
+		if err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit(ctx)
+}
+```
+
+Reading the stream inside the transaction, after taking the lock, matters. No other write can land on the stream between the read and the delete, so nothing is lost.
+
+```bash
+$ go run ./cmd/bookmark reinsert
+
+### events after reinsert
+  3  person-2  1  Registered    2025-06-01  {"email":"bob@example.com","name":"Bob Jones","plan":"pro"}
+  4  person-1  1  Registered    2025-01-01  {"erased":true,"plan":"free"}
+  5  person-1  2  EmailChanged  2025-03-01  {"erased":true}
+copy (append)  bookmark 3 -> 5, 2 new events
+copy (upsert)  bookmark 3 -> 5, 2 new events
+person_view    bookmark 3 -> 5, 2 new events
+### copy (append), person-1
+  1  1  Alice Smith  alice@example.com
+  2  2  -            alice@work.example
+  4  1  -            -
+  5  2  -            -
+### copy (upsert), person-1
+  4  1  -  -
+  5  2  -  -
+### person_view
+  person-1  -          -
+  person-2  Bob Jones  bob@example.com
+```
+
+Alice's stream moved to the end of the log, at positions 4 and 5. Every reader saw two new events. The read model replayed them and lost the name and email. The upsert copy replaced its two rows.
+
+The append-only copy is the warning. It now holds **both** versions of Alice's events, and the old one still has her name. The erasure reached it, and it ignored the erasure. A rewrite only works for readers that know a repeat can happen.
+
+## What a Reader of Rewritable Streams Must Do
+
+- **An event's identity is `(stream_type, stream_id, version)`, not `position`.** When an event you already hold arrives again, replace it. Don't add a second copy.
+- **Don't use `timestamp` to find new events.** Look at the output again. Positions 4 and 5 carry the dates 2025-01-01 and 2025-03-01, older than position 3. A reader that asks for `timestamp > last_seen` misses the rewrite completely, which is the same failure as the `UPDATE`.
+- **Positions disappear.** Positions 1 and 2 no longer exist. Don't store a position as a link to an event; store the stream and version.
+
+The warehouse case is worth a separate word. A warehouse copy that replicates the `events` table (change data capture, or a managed "zero-ETL" feed) doesn't see a rewrite at all. It sees a delete of two rows and an insert of two rows. That is fine for a copy that mirrors the table, because the old rows go. It is not fine for anything built on top of it that keeps history, such as a slowly changing dimension or a snapshot table. Those keep the deleted rows on purpose.
+
+# The Commit-Order Gap
+
+Delete and re-insert relies on one thing: a reader with a bookmark must see every new row. A plain sequence doesn't promise that.
+
+The **Postgres** documentation is clear that sequences have gaps. A value [*"is not reclaimed for re-use if the calling transaction later aborts"*](https://www.postgresql.org/docs/current/functions-sequence.html). Gaps are harmless here, because the reader asks for `position > bookmark` and doesn't count. The problem is subtler. A transaction takes its position when it inserts, not when it commits. So a transaction that inserts first and commits last makes a row with a **lower** position appear **after** a higher one. [Oskar Dudycz describes the same issue for outbox tables](https://event-driven.io/en/ordering_in_postgres_outbox/).
+
+Here is that, with two writers and no lock. The slow writer inserts and then waits two seconds before it commits. The fast writer inserts and commits straight away.
+
+```bash
+$ go run ./cmd/gap nolock
+
+ 0.01s  slow writer inserted position 1
+ 0.22s  fast writer inserted position 2
+ 0.22s  fast writer committed position 2
+ 0.71s  reader polls: got [2], bookmark now 2
+ 2.02s  slow writer committed position 1
+ 2.02s  reader polls: got [], bookmark now 2
+ 2.02s  table holds [1 2], reader saw [2]
+```
+
+The reader never sees position 1. If position 1 were a rewritten event, that copy would keep the personal data for good.
+
+## A Global Advisory Lock
+
+Our fix is the lock from earlier. Every write takes [`pg_advisory_xact_lock`](https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS) on the same key before it inserts anything. A transaction-level advisory lock is held until the transaction ends, and *"there is no explicit unlock operation"* ([docs](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS)). So only one transaction at a time can hold unclaimed positions, and positions become visible in the order they were handed out.
+
+```bash
+$ go run ./cmd/gap lock
+
+ 0.01s  slow writer waits for the lock
+ 0.01s  slow writer inserted position 1
+ 0.21s  fast writer waits for the lock
+ 0.72s  reader polls: got [], bookmark now 0
+ 2.01s  slow writer committed position 1
+ 2.01s  fast writer inserted position 2
+ 2.02s  fast writer committed position 2
+ 2.02s  reader polls: got [1 2], bookmark now 2
+```
+
+The cost is that every write to the store now waits in one line. To put a number on it, I ran 1 or 16 writers for 10 seconds each, every transaction appending one event. In the "2ms hook" rows each transaction also spends 2ms on other work before it commits, the way a projection or a job queued inside the same transaction would.
+
+```bash
+$ for hook in 0 2; do for w in 1 16; do for m in nolock lock; do ./bin/bench $m $w $hook; done; done; done
+
+nolock  workers=1   hook=0ms    1054 appends/s  p50=740µs     p99=2.66ms
+lock    workers=1   hook=0ms     714 appends/s  p50=1.13ms    p99=3.64ms
+nolock  workers=16  hook=0ms    6511 appends/s  p50=2.34ms    p99=4.16ms
+lock    workers=16  hook=0ms    1262 appends/s  p50=11.63ms   p99=34.54ms
+nolock  workers=1   hook=2ms     234 appends/s  p50=4.12ms    p99=6.08ms
+lock    workers=1   hook=2ms     220 appends/s  p50=4.4ms     p99=6.75ms
+nolock  workers=16  hook=2ms    2633 appends/s  p50=5.53ms    p99=19.07ms
+lock    workers=16  hook=2ms     206 appends/s  p50=79.24ms   p99=89.22ms
+```
+
+Every row in the `nolock` runs also wrote the `xid8` column used later, so they are a fair baseline for that approach too. With one writer the lock costs one extra round trip. With 16 writers it caps the store at about 1,260 appends a second, against 6,511 without it. With 2ms of work in each transaction the locked store drops to 206 a second while the unlocked store does 2,633. The lock is held for the **whole** transaction, so everything you put inside the transaction (projections, queued jobs) multiplies its cost. These are numbers from a laptop running **Docker**, so look at the ratios, not the totals.
+
+For our store that ceiling is far above the real write rate. For a busy store it isn't, and there are two other approaches.
+
+## Other Ways to Close the Gap
+
+**Marten** (a .NET event store on **Postgres**) lets writers run in parallel and makes the reader careful instead. Its async daemon tracks a ["high water mark"](https://martendb.io/events/projections/async-daemon#sequence-gaps-and-the-high-water-mark), the highest position below which there are no holes. *"It advances contiguously, so it stops under any hole in the event sequence."* A hole either fills (a slow transaction commits) or is proven dead. The current docs say it checks **Postgres** for a transaction that could still fill the gap before it skips one (`UseTransactionEvidenceForGapSkipping`), and `StaleSequenceThreshold` sets how long a hole waits before the daemon considers it.
+
+The other approach uses transaction IDs. **Postgres 13** added the `xid8` type and [`pg_current_snapshot()`](https://www.postgresql.org/docs/current/functions-info.html#FUNCTIONS-PG-SNAPSHOT-PARTS). Each event stores the ID of the transaction that wrote it, and the reader only takes events from transactions older than the oldest one still running. The docs define a snapshot's `xmin` as the *"lowest transaction ID that was still active. All transaction IDs less than xmin are either committed and visible, or rolled back and dead."* **Emmett**, a **Node.js** event store, [reads like this](https://github.com/event-driven-io/emmett/blob/ec85afef7acce5b702006b99fff6959e742e0c15/src/packages/emmett-postgresql/src/eventStore/schema/readMessagesBatch.ts#L84-L118).
+
+```sql
+ALTER TABLE events ADD COLUMN tx xid8 NOT NULL DEFAULT pg_current_xact_id();
+
+SELECT position, tx FROM events
+WHERE (tx, position) > ($1, $2)
+  AND tx < pg_snapshot_xmin(pg_current_snapshot())
+ORDER BY tx, position;
+```
+
+With no lock, the same two writers as before:
+
+```bash
+$ go run ./cmd/gap xid
+
+ 0.01s  slow writer inserted position 1
+ 0.21s  fast writer inserted position 2
+ 0.22s  fast writer committed position 2
+ 0.71s  reader polls: got [], bookmark now (xid 0, position 0)
+ 2.02s  slow writer committed position 1
+ 2.02s  reader polls: got [1 2], bookmark now (xid 820, position 2)
+```
+
+The reader holds back position 2 until position 1 is safe. The bookmark is a pair, and that detail matters. A transaction gets its ID at its first write, which may be to another table, long before it inserts an event. So a lower transaction ID can sit on a higher position. Here transaction X writes to another table first, then Y inserts an event, then X inserts one and commits. With a bookmark on `position` alone:
+
+```bash
+$ go run ./cmd/gap xid-position-only
+
+ 0.01s  X starts, writes elsewhere first, gets xid 825
+ 0.02s  Y inserts position 1 with xid 826, stays open
+ 0.02s  X inserts position 2 with xid 825 and commits
+ 0.02s  reader polls: got [2], bookmark now 2
+ 0.02s  Y commits
+ 0.02s  reader polls: got [], bookmark now 2
+ 0.02s  reader saw [2]
+```
+
+Position 1 is skipped again, even with the `xmin` filter. With the pair as the bookmark, in `(tx, position)` order, it isn't:
+
+```bash
+$ go run ./cmd/gap xid-order
+
+ 0.02s  reader polls: got [2], bookmark now (xid 828, position 2)
+ 0.02s  Y commits
+ 0.02s  reader polls: got [1], bookmark now (xid 829, position 1)
+ 0.02s  reader saw [2 1]
+```
+
+Notice the order: the reader saw position 2 before position 1. That is correct, but it means "position order" and "reading order" are no longer the same thing.
+
+This approach has its own cost, and it lands on readers instead of writers. `xmin` is the oldest transaction still running **anywhere in the database**, not just in the event store. One open transaction that wrote to an unrelated table holds every reader still.
+
+```bash
+$ go run ./cmd/gap xid-stall
+
+ 0.02s  an unrelated transaction writes to other_table and stays open
+ 0.02s  writer inserted position 1
+ 0.02s  writer committed position 1
+ 0.02s  reader polls: got [], bookmark now (xid 0, position 0)
+ 1.03s  reader polls: got [], bookmark now (xid 0, position 0)
+ 1.03s  unrelated transaction commits
+ 1.03s  reader polls: got [1], bookmark now (xid 823, position 1)
+```
+
+A migration or a big backfill on the same database stops every projection until it commits. Marten's docs say the same about their approach: *"an open transaction that will never commit is the thing that can stall it."*
+
+So the choice is where you pay. The global lock serialises writers. The high water mark and the `xid8` reader keep writers parallel and make readers wait for slow transactions. All three keep the property delete and re-insert needs: a reader past its bookmark sees the rewrite.
+
+# Don't Re-run the Side Effects
+
+Our store runs hooks inside the commit transaction. A hook can update a read model, queue a job or queue a webhook, and because it is in the same transaction, a job exists if and only if its event was committed. That is a good design, until you re-insert events.
+
+A rewrite inserts every event of the stream again. If it goes through the same store as normal writes, every hook sees every event again. Here the normal store queues a welcome email for `Registered` and a webhook for `EmailChanged`. The first two jobs ran when Alice signed up.
+
+```bash
+$ go run ./cmd/hooks
+
+### rewrite through the app store
+  job 1  send_welcome_email (done)            version 1
+  job 2  send_email_changed_webhook (done)    version 2
+  job 3  send_welcome_email                   version 1
+  job 4  send_email_changed_webhook           version 2
+  lookups rows left: 1
+### rewrite through the erasure store
+  job 1  send_welcome_email (done)            version 1
+  job 2  send_email_changed_webhook (done)    version 2
+  lookups rows left: 0
+```
+
+Through the app store, erasing Alice queues a second welcome email and tells a partner, again, that her email changed. The lookup table still holds her email. In our real system the hooks also queue the update that tells another service about the session, so a rewrite through the normal store would have announced every old event as new.
+
+So the rewrite runs through its own store. That store is built from the same repository code, but its **only** hook is the erasure hook, which deletes the person's row from a lookup table in the same transaction. Nothing is queued.
+
+That raises a fair question. If nothing is queued, how do downstream services learn about the erasure? Not by replaying the events' own side effects. If another service needs to know, send it one explicit message ("person-1's identity details were erased"), designed for that purpose, carrying no personal data.
+
+# Option 3: Delete the Whole Stream
+
+Sometimes the right answer is that nothing about this person should remain. Deleting the stream looks simple. It has three problems.
+
+**Readers don't see it.** A `DELETE` creates no new position, so it is as invisible as the `UPDATE`.
+
+```bash
+$ go run ./cmd/bookmark delete
+
+### events after delete
+  3  person-2  1  Registered  2025-06-01  {"email":"bob@example.com","name":"Bob Jones","plan":"pro"}
+copy (append)  bookmark 3 -> 3, 0 new events
+copy (upsert)  bookmark 3 -> 3, 0 new events
+person_view    bookmark 3 -> 3, 0 new events
+### person_view
+  person-1  Alice Smith  alice@work.example
+  person-2  Bob Jones    bob@example.com
+```
+
+**Optimistic concurrency stops protecting the stream.** The unique constraint only rejects a version that already exists. Once the stream is gone, nothing exists. Here a slow request loads Alice's stream at version 2, the erasure deletes it, and the slow request then appends version 3. Then a new person signs up and gets the same ID (say it is derived from an email address or an external account).
+
+```bash
+$ go run ./cmd/stream hard-delete
+
+a slow request loads person-1 at version 2
+erasure: stream deleted
+slow request appends PlanChanged at version 3: err=<nil>
+new sign-up reuses the id at version 1: err=<nil>
+### events for person-1
+  3  3  PlanChanged  {"plan":"pro"}
+  4  1  Registered   {"email":"carol@example.com","name":"Carol White","plan":"free"}
+```
+
+Both writes succeed. Carol's stream now starts with Alice's plan change, at a lower position than Carol's own registration, and Carol is on a paid plan she never chose. A process manager (a long-running workflow that reacts to events and keeps its own state) does the same thing from the other side: if it is waiting on person-1 when the stream is deleted, its next command lands on an empty stream.
+
+**"Does this exist?" gets harder.** There are now several answers to the question, and they can disagree. I've seen an existence check that looked for a `Registered` event anywhere in the stream and ignored a later `Deleted` event. The read model said "not found". The aggregate said "already exists" and refused to register the ID again. Then a projection with `ON CONFLICT DO NOTHING` kept the old row and disagreed with both. When two parts of a system disagree about whether something exists, the disagreement is the bug.
+
+## A Tombstone Instead
+
+Our answer is to keep the stream and end it. Rewrite the payloads to remove the personal data, then append an `Erased` event with no personal data in it. The stream keeps its versions, and the tombstone has a new position.
+
+```bash
+$ go run ./cmd/stream tombstone
+
+a slow request loads person-1 at version 2
+erasure: payloads rewritten, Erased appended
+slow request appends PlanChanged at version 3: err=ERROR: duplicate key value violates unique constraint "events_stream_type_stream_id_version_key" (SQLSTATE 23505)
+new sign-up reuses the id at version 1: err=ERROR: duplicate key value violates unique constraint "events_stream_type_stream_id_version_key" (SQLSTATE 23505)
+### events for person-1
+  3  1  Registered    {"erased":true,"plan":"free"}
+  4  2  EmailChanged  {"erased":true}
+  5  3  Erased        {}
+### does person-1 exist?
+  has a Registered event  true
+  last of Registered/Erased is Registered  false
+  row in person_view  false
+```
+
+The slow request now fails, as it should. The read model saw the `Erased` event and deleted its row. And the naive existence check still says `true`, which is the bug above in one line of SQL. Every check must fold the tombstone in, the same way the read model does.
+
+The new sign-up fails too, because the ID is used up. That is a product decision, and it should be made on purpose. If an ID can come back, make it a new stream with a new ID and map to it, rather than reopening an erased one.
+
+Two more choices about tombstones:
+
+- **What goes in it.** Only what you are allowed to keep: that the erasure happened, when, and why (retention, or a request). Never the data it replaced, and not a hash of it either. A hash of an email address is easy to reverse by hashing a list of addresses.
+- **Whether to delete the old events too.** You can append the tombstone and then delete every earlier event. That is close to what **KurrentDB** (formerly **EventStoreDB**) calls a [hard delete](https://docs.kurrent.io/server/v25.0/features/streams#hard-delete): *"Hard deletion of a stream is permanent; you cannot append or recreate it."* Even there the data isn't gone at once. Its events stay on disk until a [scavenge](https://docs.kurrent.io/server/v25.0/operations/scavenge.html) rewrites the files: *"The events are, however, still present in the database."*
+
+# Option 4: Crypto-Shredding
+
+Crypto-shredding encrypts each person's personal fields with a key of their own, kept outside the event store. To erase the person, delete the key. The events never change, and every copy of them (read models built from ciphertext, the warehouse, backups) becomes unreadable at once.
+
+```go
+func main() {
+	keys := Keys{}
+	stored := []Registered{
+		{"person-1", keys.Seal("person-1", "Alice Smith"), "free"},
+		{"person-2", keys.Seal("person-2", "Bob Jones"), "pro"},
+	}
+
+	replay := func() {
+		for _, e := range stored {
+			name, err := keys.Open(e.Subject, e.Name)
+			if errors.Is(err, ErrShredded) {
+				name = "[erased]"
+			}
+			fmt.Printf("  %s  %-11s  %s\n", e.Subject, name, e.Plan)
+		}
+	}
+
+	fmt.Println("### replay")
+	replay()
+
+	delete(keys, "person-1")
+
+	fmt.Println("### replay after deleting person-1's key")
+	replay()
+	fmt.Printf("### the event still holds %d bytes of ciphertext\n", len(stored[0].Name))
+}
+```
+
+[Run in Go Playground ↗](https://go.dev/play/p/IKkLc8QaNQQ)
+
+```
+### replay
+  person-1  Alice Smith  free
+  person-2  Bob Jones    pro
+### replay after deleting person-1's key
+  person-1  [erased]     free
+  person-2  Bob Jones    pro
+### the event still holds 52 bytes of ciphertext
+```
+
+It's the only option that reaches copies you can't list. It also has real costs.
+
+- **Every reader needs the key store.** Every projection, every rebuild and every warehouse query that needs a name has to decrypt. If the key store is slow or down, so is everything else. If a reader decrypts and stores the plain value, that copy is no longer covered by the key.
+- **The key store needs its own backups**, and deleting a key from the live store doesn't delete it from those backups. You have moved the problem, not removed it, although to a much smaller place.
+- **You can't query encrypted fields.** No index on a name, no search by email, unless you add a separate lookup (which is personal data again).
+- **Its legal standing is not settled.** Regulators consistently say that encrypted personal data is still personal data. The EDPB's [blockchain guidelines](https://www.edpb.europa.eu/system/files/2026-07/edpb_guidelines_202502_blockchain_v2_en.pdf) say that after the key is deleted *"the encrypted data will be unintelligible, at least until the algorithm is broken… or if the key had already been compromised or leaked"*, and in the same paragraph that *"encrypted personal data is still personal data"*. They don't say that deleting a key is erasure. The UK ICO accepts putting data ["beyond use"](https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/individual-rights/right-to-erasure/) for backups that can't be overwritten at once, which is a related idea but not the same thing. If you rely on crypto-shredding, check with whoever advises you on privacy law. Don't assume it counts.
+
+# Option 5: Keep Personal Data Out of Events
+
+The simplest erasure is the one you don't need. Put the personal data in an ordinary table, keyed by a random ID, and put only that ID in the event.
+
+```json
+{"type": "Registered", "person": "p_7Kq2", "plan": "free"}
+```
+
+Erasure is then a `DELETE` from one table, and the events never change. Our identity events already work like this for the documents a person uploads: the event holds a document ID, and the document itself lives elsewhere with its own deletion.
+
+The costs:
+
+- **Events stop being a full record.** "What was this person's name when we approved them?" can no longer be answered from the log. Sometimes that is exactly what you want.
+- **Rebuilding a read model needs the side table**, as it exists now, not as it was. A projection that shows "the name at the time" can't be rebuilt.
+- **Readers still copy it.** A read model that joins the side table and stores the name is a copy, and it needs its own erasure. The reference only moves the problem to one place, which is the point.
+- **Not everything can move.** Our identity check result had to record which name and date of birth were checked, at the time, because a later decision depends on it. Those fields went in the event, and that is why we needed a rewrite at all.
+
+# Everything Downstream
+
+None of the options above touch copies that have already left the database. For each one, the question is whether you can reach it, and what it needs from you.
+
+| Copy | What it needs | Can you recall it? |
+|---|---|---|
+| Read models in the same database | Reach them by position (rewrite or tombstone) or in the same transaction (a hook) | Yes |
+| Caches | A delete by key, or a short TTL | Yes, if you know the keys |
+| Search indexes | A delete by document ID; a reindex if the index is rebuilt from a snapshot | Yes |
+| A warehouse copy of the table | It sees a delete plus an insert; history tables and snapshots built on it need their own erasure | Usually, with work |
+| Logs | Nothing, if you never log payloads. Otherwise, wait for retention | Rarely |
+| Backups and point-in-time recovery | Wait for them to expire. [PITR](https://www.postgresql.org/docs/current/continuous-archiving.html) can *"restore the database to its state at any time since your base backup was taken"*, Alice included. Re-apply erasures after any restore | No, until they expire |
+| Messages already published to a broker or another service | A separate "erased" message the consumer acts on | No |
+| Webhooks already delivered to a partner | Ask them, under whatever agreement you have | No |
+
+Two rows need a plan before the first erasure, not after.
+
+**Restores.** If you restore last week's backup, every erasure since then is undone. Keep a list of erased stream IDs (IDs only, no personal data) outside the backup, and run it again after any restore.
+
+**Data that has left your systems.** A webhook can't be recalled. The GDPR does ask a controller to tell others who process the data about an erasure request, but [Article 17(2)](https://gdpr-info.eu/art-17-gdpr/) only applies where the controller *"has made the personal data public"*. For partners, what they must do depends on your contract with them. The engineering answer is the same in both cases: send less in the first place. A webhook that says "session 123 changed, fetch it" leaks nothing; one that carries the person's name can never be taken back.
+
+# Side by Side
+
+| Option | Readers by position see it | Events unchanged | Copies you can't list | Main cost |
+|---|---|---|---|---|
+| `UPDATE` in place | No | No | Not reached | Invisible downstream; needs an `UPDATE` grant |
+| Delete and re-insert | Yes | No | Not reached | Readers must upsert by `(stream, version)`; needs gap-free reading |
+| Delete the stream | No | Gone | Not reached | Breaks concurrency checks and existence checks; add a tombstone |
+| Crypto-shredding | Not needed | Yes | Made unreadable | Key store on every read path; legal standing debated |
+| Data out of events | Not needed | Yes | Only the side table's copies | Events are no longer a full record |
+
+# Wrapping Up
+
+We use two of these together. Personal data that doesn't drive later decisions stays out of events. The identity details that do go into events are removed by delete and re-insert, with a global lock so a bookmarked reader can't skip the rewritten rows. The rewrite runs through a store whose only hook is the erasure hook, so no side effect runs twice.
+
+What I'd take from it:
+
+- Any change to the event store that a reader can't see by position is a change that copies will never get. That includes `UPDATE` and `DELETE`.
+- A reader of rewritable streams identifies an event by `(stream, version)`, replaces repeats, and never orders by timestamp.
+- Gap-free reading is not free. Pick where you pay: serialised writers, or readers that wait for the oldest open transaction.
+- Never erase through a path that re-runs the events' side effects.
+- Deleting a whole stream needs a tombstone, and every "does this exist?" check must read it.
+- Write down which copies you can't recall before the first request arrives.
+
+# References
+
+[Article 17: Right to erasure | GDPR](https://gdpr-info.eu/art-17-gdpr/)
+
+[Sequence Manipulation Functions | PostgreSQL Documentation](https://www.postgresql.org/docs/current/functions-sequence.html)
+
+[CREATE SEQUENCE | PostgreSQL Documentation](https://www.postgresql.org/docs/current/sql-createsequence.html)
+
+[Advisory Locks | PostgreSQL Documentation](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS)
+
+[Advisory Lock Functions | PostgreSQL Documentation](https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS)
+
+[Transaction ID and Snapshot Information Functions | PostgreSQL Documentation](https://www.postgresql.org/docs/current/functions-info.html#FUNCTIONS-PG-SNAPSHOT-PARTS)
+
+[Continuous Archiving and Point-in-Time Recovery | PostgreSQL Documentation](https://www.postgresql.org/docs/current/continuous-archiving.html)
+
+[How Postgres sequences issues can impact your messaging guarantees | Oskar Dudycz](https://event-driven.io/en/ordering_in_postgres_outbox/)
+
+[readMessagesBatch.ts | Emmett](https://github.com/event-driven-io/emmett/blob/ec85afef7acce5b702006b99fff6959e742e0c15/src/packages/emmett-postgresql/src/eventStore/schema/readMessagesBatch.ts#L84-L118)
+
+[Sequence Gaps and the High Water Mark | Marten Documentation](https://martendb.io/events/projections/async-daemon#sequence-gaps-and-the-high-water-mark)
+
+[Streams: soft delete and hard delete | KurrentDB Documentation](https://docs.kurrent.io/server/v25.0/features/streams#hard-delete)
+
+[Scavenging | KurrentDB Documentation](https://docs.kurrent.io/server/v25.0/operations/scavenge.html)
+
+[Guidelines 02/2025 on processing of personal data through blockchain technologies | EDPB](https://www.edpb.europa.eu/system/files/2026-07/edpb_guidelines_202502_blockchain_v2_en.pdf)
+
+[Opinion 05/2014 on Anonymisation Techniques | Article 29 Working Party](https://ec.europa.eu/justice/article-29/documentation/opinion-recommendation/files/2014/wp216_en.pdf)
+
+[Right to erasure | ICO](https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/individual-rights/right-to-erasure/)
