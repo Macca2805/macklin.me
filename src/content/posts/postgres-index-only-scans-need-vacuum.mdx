@@ -94,9 +94,7 @@ Now let's see how much of the table is all-visible.
 SELECT relpages, relallvisible,
        round(100.0 * relallvisible / nullif(relpages, 0), 1) AS pct_all_visible
 FROM pg_class WHERE relname = 'events';
-```
 
-```
  relpages | relallvisible | pct_all_visible
 ----------+---------------+-----------------
    204068 |             0 |             0.0
@@ -107,9 +105,7 @@ None of it. And the planner knows that, so with a perfectly good covering index 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
 SELECT created_at, amount FROM events WHERE account_id = 4242;
-```
 
-```
  Bitmap Heap Scan on events (actual time=0.041..0.667 rows=100 loops=1)
    Recheck Cond: (account_id = 4242)
    Heap Blocks: exact=100
@@ -125,9 +121,7 @@ The planner costs an index-only scan using `relallvisible / relpages` from `pg_c
 SET enable_bitmapscan = off;
 EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
 SELECT created_at, amount FROM events WHERE account_id = 4243;
-```
 
-```
  Index Only Scan using events_account_created on events (actual time=0.026..0.589 rows=100 loops=1)
    Index Cond: (account_id = 4243)
    Heap Fetches: 100
@@ -140,9 +134,7 @@ Now let's vacuum.
 
 ```sql
 VACUUM (VERBOSE) events;
-```
 
-```
 pages: 0 removed, 204068 remain, 204068 scanned (100.00% of total)
 tuples: 0 removed, 10000000 remain, 0 are dead but not yet removable
 ...
@@ -155,9 +147,7 @@ There was nothing to clean up, not a single dead row. The only useful thing this
  relpages | relallvisible | pct_all_visible
 ----------+---------------+-----------------
    204068 |        204068 |           100.0
-```
 
-```
  Index Only Scan using events_account_created on events (actual time=0.014..0.019 rows=100 loops=1)
    Index Cond: (account_id = 4244)
    Heap Fetches: 0
@@ -205,17 +195,13 @@ After waiting a little over two minutes (autovacuum checks each database once a 
 ```sql
 SELECT n_live_tup, n_ins_since_vacuum, last_vacuum, last_autovacuum, last_autoanalyze
 FROM pg_stat_user_tables WHERE relname = 'events';
-```
 
-```
 n_live_tup         | 11500024
 n_ins_since_vacuum | 1500000
 last_vacuum        | 2026-12-07 13:19:59.477852+00
 last_autovacuum    |
 last_autoanalyze   | 2026-12-07 13:21:22.607709+00
-```
 
-```
  reltuples | relpages | relallvisible | pct_all_visible
 -----------+----------+---------------+-----------------
   11500024 |   234680 |        204067 |            87.0
@@ -227,9 +213,7 @@ Autoanalyze ran. Autovacuum did not, and the table is 87% all-visible. That soun
 EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
 SELECT created_at, amount FROM events
 WHERE account_id = 4245 AND created_at >= '2026-04-26';
-```
 
-```
  Index Only Scan using events_account_created on events (actual time=0.025..0.112 rows=15 loops=1)
    Index Cond: ((account_id = 4245) AND (created_at >= '2026-04-26 00:00:00+00'::timestamp with time zone))
    Heap Fetches: 15
@@ -251,15 +235,11 @@ That brings the trigger down to `1000 + 0.01 * 11,500,024`, about 116,000 insert
 ```
 n_ins_since_vacuum | 0
 last_autovacuum    | 2026-12-07 13:23:30.51396+00
-```
 
-```
  reltuples | relpages | relallvisible | pct_all_visible
 -----------+----------+---------------+-----------------
   11499921 |   234680 |        234680 |           100.0
-```
 
-```
  Index Only Scan using events_account_created on events (actual time=0.018..0.023 rows=15 loops=1)
    Heap Fetches: 0
    Buffers: shared hit=6
@@ -289,9 +269,7 @@ INSERT INTO audit_log SELECT g, 'event ' || g FROM generate_series(1, 100000) g;
 VACUUM ANALYZE audit_log;
 INSERT INTO audit_log SELECT g, 'event ' || g FROM generate_series(100001, 150000) g;
 -- wait two minutes
-```
 
-```
 == PG 12
  last_autovacuum |       last_autoanalyze        | relpages | relallvisible
 -----------------+-------------------------------+----------+---------------
@@ -329,15 +307,11 @@ VACUUM orders;
 -- all_visible: 800 of 800 pages
 
 UPDATE orders SET note = 'called customer' WHERE id % 100 = 1;
-```
 
-```
  step               | n_tup_upd | n_tup_hot_upd
 --------------------+-----------+---------------
  note (not indexed) |      1000 |          1000
-```
 
-```
  all_visible
 -------------
            0
@@ -365,9 +339,7 @@ An index-only scan needs every column the query uses to be in the index. Add one
 ```sql
 EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
 SELECT created_at, amount, description FROM events WHERE account_id = 4249;
-```
 
-```
  Bitmap Heap Scan on events (actual time=0.327..1.340 rows=115 loops=1)
    Recheck Cond: (account_id = 4249)
    Heap Blocks: exact=115
@@ -401,9 +373,7 @@ In practice the planner picks anything else that is available:
 ```sql
 SET enable_indexscan = off;
 EXPLAIN SELECT created_at, amount FROM events WHERE account_id = 4249;
-```
 
-```
  Bitmap Heap Scan on events  (cost=5.44..455.33 rows=114 width=14)
    Recheck Cond: (account_id = 4249)
    ->  Bitmap Index Scan on events_account_created  (cost=0.00..5.41 rows=114 width=0)
@@ -415,9 +385,7 @@ But if every other option is also switched off, the "disabled" index-only scan i
 SET enable_bitmapscan = off;
 SET enable_seqscan = off;
 EXPLAIN SELECT created_at, amount FROM events WHERE account_id = 4249;
-```
 
-```
  Index Only Scan using events_account_created on events  (cost=10000000000.56..10000000010.56 rows=114 width=14)
    Index Cond: (account_id = 4249)
 ```
