@@ -1,9 +1,9 @@
 ---
 title: "Kubernetes Checks a Pod's Dependencies Only When It Starts"
 slug: "kubernetes-breaks-at-the-next-pod-start"
-date: "2026-12-07"
+date: "2026-09-12"
 hero: "/images/kubernetes-breaks-at-the-next-pod-start-hero.jpg"
-description: "_7th December 2026 · 14 minute read_"
+description: "_12th September 2026 · 14 minute read_"
 type: "post"
 ---
 
@@ -155,8 +155,8 @@ So anything in the pod that talks to the Kubernetes API (a controller, an operat
 Tokens for outside systems are a slower fuse. Workload identity setups (the cloud provider kind, where a pod swaps its token for cloud credentials) mount a second, projected token with their own audience. The kubelet refreshes that token before it expires, and to do that it has to ask the API server for a new one. I mounted one with `expirationSeconds: 600` and deleted the ServiceAccount.
 
 ```
-$ kubectl exec exporter -- cat /var/run/secrets/cloud/token   # payload decoded with jq
-{"iat":"2026-12-07T13:22:42Z","exp":"2026-12-07T13:32:42Z"}
+$ kubectl exec exporter -- cat /var/run/secrets/cloud/token   # payload decoded with jq, dates trimmed
+{"iat":"13:22:42Z","exp":"13:32:42Z"}
 
 # at 13:34:35Z, two minutes after it expired, the file still holds the same token
 
