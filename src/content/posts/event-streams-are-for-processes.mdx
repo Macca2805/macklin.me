@@ -1,0 +1,367 @@
+---
+title: "Event Streams Are for Processes, Not People"
+slug: "event-streams-are-for-processes"
+date: "2026-12-13"
+hero: "/images/event-streams-are-for-processes-hero.jpg"
+description: "_13th December 2026 · 14 minute read_"
+type: "post"
+---
+
+
+> In an event-sourced system, give a stream to something that **happens**: a booking, an onboarding, a payment, an application from submitted to decided. Don't give one to something that **lives**: a person, a business, a team. Those are plain tables, and the process streams point at them by id. This post builds a small event store on **PostgreSQL** and a fold in **Go**, and measures what goes wrong when a stream belongs to a person instead of a process.
+
+# Context
+
+I was reviewing a design for a team model. It had a `person` and a `business`, and both were plain tables with normal migrations. Someone asked why they weren't event streams, since the rest of the system was event-sourced.
+
+My answer was a rule I'd been using without writing down. **A stream is for a process that happens.** It has a beginning and an end. A booking is requested, confirmed, paid for and completed. An application is submitted and then decided. A **long-lived entity** is different. A person signs up once and then does things for years. That's a row in a table, and each thing they do is its own process with its own stream, which names the person by `person_id`.
+
+That's an opinion. This post tries to back it with numbers. I built the same small domain two ways and measured four things: how long it takes to load a stream, how often two writers collide, what snapshots fix and what they don't, and what happens to old event shapes over time. Then I'll cover the cases where the rule is wrong, and where it disagrees with the usual advice.
+
+## Building Blocks
+
+- **PostgreSQL 17.12** (the `postgres:17` Docker image, on Linux arm64)
+- **Go 1.26.4** with **pgx v5.13.0**
+- **Docker 29.4**, on an Apple M5 Pro
+
+The database and the benchmark both run as containers on the same **Docker** network, so every query goes over a real TCP connection.
+
+# The Event Store
+
+The event store is one append-only table. It's close to what you'd find in most home-grown **Postgres** event stores.
+
+```sql
+CREATE TABLE events (
+  position    BIGSERIAL PRIMARY KEY,
+  timestamp   timestamptz NOT NULL DEFAULT now(),
+  stream_type text NOT NULL,
+  stream_id   text NOT NULL,
+  event_type  text NOT NULL,
+  version     int  NOT NULL,
+  metadata    jsonb NOT NULL,
+  payload     jsonb NOT NULL,
+  UNIQUE (stream_type, stream_id, version)
+);
+```
+
+A stream is every row with the same `stream_type` and `stream_id`. `version` counts from 0 inside each stream. The unique constraint is the whole concurrency story. To write, you read the stream, decide what happens next, and insert the new event at the next version. If someone else inserted that version first, the insert fails, and you know your decision was made on stale data. This is called **optimistic concurrency**: no locks while you think, and a check when you write. Greg Young's *CQRS Documents* describe the same table shape.
+
+To get the current state of a stream, you read its events in order and apply each one to a state value. That's called a **fold**. Here is the fold for a booking.
+
+```go
+type BookingState struct {
+	Version int
+	B       Booking
+}
+
+func (s *BookingState) Apply(e Event) error {
+	s.Version = e.Version + 1
+	switch e.Type {
+	case "BookingRequested":
+		var p struct {
+			BookingID string `json:"booking_id"`
+			PersonID  string `json:"person_id"`
+			Price     int    `json:"price_cents"`
+		}
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			return err
+		}
+		s.B = Booking{ID: p.BookingID, PersonID: p.PersonID, Price: p.Price}
+	case "BookingConfirmed":
+		s.B.Confirmed = true
+	case "PaymentTaken":
+		var p struct {
+			Amount int `json:"amount_cents"`
+		}
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			return err
+		}
+		s.B.Paid += p.Amount
+	case "BookingCompleted":
+		s.B.Done = true
+	default:
+		return fmt.Errorf("unknown event type %q", e.Type)
+	}
+	return nil
+}
+
+// Output, folding a four-event booking stream:
+// after BookingRequested version=1 {ID:b-1 PersonID:p-42 Price:12000 Paid:0 Confirmed:false Done:false}
+// after BookingConfirmed version=2 {ID:b-1 PersonID:p-42 Price:12000 Paid:0 Confirmed:true Done:false}
+// after PaymentTaken     version=3 {ID:b-1 PersonID:p-42 Price:12000 Paid:12000 Confirmed:true Done:false}
+// after BookingCompleted version=4 {ID:b-1 PersonID:p-42 Price:12000 Paid:12000 Confirmed:true Done:true}
+```
+
+[Run in Go Playground ↗](https://go.dev/play/p/dcDV7d9hdlg)
+
+## Two Designs for the Same Domain
+
+The domain is a person who makes bookings. Each booking is requested, confirmed, paid for and completed, which is four events. Now and then the person changes their email.
+
+- **Person stream.** One stream per person, `stream_type = 'Person'`. Every booking event and every email change goes into it. The fold keeps the person's email, their open bookings, a count of completed bookings and the total they've paid.
+- **Process streams.** The person is a row in a `person` table. Each booking is its own stream, `stream_type = 'Booking'`, and its first event carries the `person_id`.
+
+```mermaid
+flowchart LR
+  subgraph A["Person stream"]
+    P1["Person p-42<br/>v0 BookingRequested b-1<br/>v1 BookingConfirmed b-1<br/>...<br/>v9999 Completed b-2500<br/>(grows for life)"]
+  end
+  subgraph B["Process streams"]
+    T["person table<br/>p-42, email"]
+    B1["Booking b-1<br/>v0..v3"]
+    B2["Booking b-2<br/>v0..v3"]
+    B3["Booking b-2500<br/>v0..v3"]
+    B1 -- person_id --> T
+    B2 -- person_id --> T
+    B3 -- person_id --> T
+  end
+```
+
+To make the indexes do real work, the table starts with 1,000,000 background events: 250,000 four-event booking streams spread across 50,000 people.
+
+# Loading a Stream
+
+A command handler loads the stream before every write, so load time is paid on every command, not only on reads. I gave one person a stream of 10, 100, 1,000, 10,000 and 100,000 events, and timed reading and folding it against reading and folding one of that person's booking streams. Each figure is the median (p50) and 95th percentile (p95) of 101 runs, or 21 runs for the largest stream, after two warm-up runs.
+
+```
+$ docker run --rm --network esproc-net -v "$PWD":/app \
+    -e DATABASE_URL="postgres://postgres:pw@esproc-db:5432/postgres?sslmode=disable" \
+    alpine /app/streams-linux
+
+== load + fold: one person stream vs one booking stream ==
+events    person p50   person p95   payload      booking p50  booking p95
+10        0.06ms       0.09ms       1.0 KB       0.05ms       0.07ms
+100       0.15ms       0.22ms       9.6 KB       0.05ms       0.07ms
+1000      1.06ms       1.28ms       98.0 KB      0.05ms       0.07ms
+10000     11.59ms      13.79ms      1001.5 KB    0.05ms       0.07ms
+100000    111.56ms     128.34ms     10234.0 KB   0.07ms       0.08ms
+```
+
+The person stream grows in a straight line, about 1.1 microseconds per event. The booking stream doesn't grow at all, because a booking has four events whether the person has made one booking or twenty-five thousand.
+
+Splitting the time shows that the database isn't the only cost. About half of it is reading the rows and about half is decoding the JSON in the fold.
+
+```
+  1000 events: read only p50 0.51ms, fold only (in memory) p50 0.58ms
+ 10000 events: read only p50 4.58ms, fold only (in memory) p50 6.18ms
+100000 events: read only p50 43.93ms, fold only (in memory) p50 59.13ms
+```
+
+Is 10,000 events for one person a lot? It depends on the domain. A person who books a weekly class for four years, with four events each, writes about 830 events. Add logins, preference changes, notifications and support contacts, and a busy account gets to 10,000 without anyone noticing. The point isn't the exact number. The point is that a person stream has **no upper bound**, and a process stream does.
+
+# Two Writers on One Stream
+
+Load time matters more than it looks, because it is also the window for a version conflict. Between your read and your insert, anyone who writes to the same stream makes your insert fail.
+
+Here's the write path. A unique violation (SQLSTATE `23505`) is the conflict.
+
+```go
+func appendEvents(ctx context.Context, pool *pgxpool.Pool, streamType, streamID string, from int, evs []Event) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	for i, e := range evs {
+		_, err := tx.Exec(ctx, `INSERT INTO events (stream_type, stream_id, event_type, version, metadata, payload)
+			VALUES ($1,$2,$3,$4,$5,$6)`, streamType, streamID, e.Type, from+i, metadata, e.Payload)
+		if err != nil {
+			var pg *pgconn.PgError
+			if errors.As(err, &pg) && pg.Code == "23505" {
+				return errConflict
+			}
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+```
+
+With one stream per person, every process that touches the person writes to the same stream. A booking, a payment job, an email change and a reminder all compete for the next version. With process streams, they don't: a new booking starts a new stream at version 0, and the payment job writes to that booking's stream only.
+
+I started with something realistic. Two writers each send a command about every 50ms, at random times, for 100 commands each. Each command loads the person stream, folds it, and appends one event. One attempt, no retry.
+
+```
+== paced: 2 writers, one command every ~50ms each (random), 100 commands each, one attempt ==
+person stream with     10 events:   4 of 200 commands hit a version conflict (2.0%)
+person stream with   1000 events:  12 of 200 commands hit a version conflict (6.0%)
+person stream with  10000 events:  39 of 200 commands hit a version conflict (19.5%)
+person stream with 100000 events:  88 of 200 commands hit a version conflict (44.0%)
+```
+
+The same two writers, at the same rate, conflict 22 times as often on the long stream. Nothing about the workload changed. Only the history got longer, so each read took longer, so the window for someone else to write got wider. Roughly, the chance of a conflict is the other writer's rate times the time it takes to load the stream.
+
+Then the worst case: eight writers in a tight loop, 50 commands each, with up to three attempts per command (re-read and decide again after a conflict).
+
+```
+== concurrency: 8 workers x 50 commands, up to 3 attempts each ==
+design                       committed  conflicts  gave up    wall       cmd p50
+person stream (10 events)    149        808        251        180.13ms   3.81ms
+person stream (1000 events)  166        781        234        596.73ms   12.24ms
+person stream (10000 events) 142        856        258        3046.93ms  66.37ms
+booking streams              400        0          0          49.79ms    0.93ms
+```
+
+On one person stream, 58% to 65% of commands failed even after three attempts, at every length. On booking streams, all 400 committed on the first try, because no two commands shared a stream.
+
+Eight things happening to one person at the same moment is unusual. The paced run is the one to take seriously. But a background job that touches every person, such as a monthly statement or a data migration, is exactly the kind of writer that collides with the person's own clicks, and on a person stream it collides more the older the account is.
+
+# What About Rules That Span Processes?
+
+This is the strongest argument for a person stream, and I want to give it a fair test. Some rules really are about the person: "a person can have at most 3 open bookings". On a person stream, that rule is free. The fold knows the open bookings, and the version check stops two commands from both seeing 2 and both adding one.
+
+On process streams, each booking stream only knows about itself. So I ran the rule with eight workers trying 50 bookings each, against a limit of 3. Each try counts the person's open bookings across their booking streams, and refuses if the count is already 3.
+
+```
+== per-person rule across processes: at most 3 open bookings, 8 workers x 50 tries ==
+no lock                  accepted=10 refused=390 open bookings at end=10 (limit 3) wall=121.60ms
+person row FOR UPDATE    accepted=3 refused=397 open bookings at end=3 (limit 3) wall=180.51ms
+```
+
+Without a lock, the rule failed: 10 open bookings against a limit of 3. Several workers counted 2 at the same time, and each one added a booking. This is a real cost of process streams, and it's easy to miss because nothing errors.
+
+The fix is the `person` row. Each try takes `SELECT ... FOR UPDATE` on that row inside the same transaction as the count and the insert, and the rule holds. That's still contention on one thing per person. The difference is that only the commands that need the rule take the lock. A payment, a confirmation or a reminder doesn't. On a person stream, every write to the person pays for every rule the person has.
+
+# Snapshots
+
+The standard answer to long streams is a **snapshot**: store the folded state at some version, then load the snapshot and only the events after it. Greg Young calls these *rolling snapshots* and says they give "one to two orders of magnitude of performance gain". He also says they're "just a heuristic", and that "conceptually the event stream is still viewed in its entirety".
+
+They work. On the 100,000-event person stream, with a snapshot 50 events behind the head:
+
+```
+== snapshots on the 100000-event person stream ==
+snapshot size: 0.2 KB (open bookings in state: 1)
+snapshot + 50-event tail: p50 0.15ms p95 0.19ms
+```
+
+From 111.56ms to 0.15ms. Rebuilding them was also cheaper than I expected.
+
+```
+seeded 1000 people x 1000 events in 5.0s
+rebuild every snapshot after a fold change: 1000 people x 1000 events = 1000000 events re-read in 1.74s (576130 events/s)
+```
+
+So I won't claim snapshots are slow. What I'd say is that they fix one of the three problems:
+
+- **Load time:** fixed.
+- **Write conflicts:** not fixed. In my paced run, the conflict rate on the 10-event stream was 2%, and that's the best a snapshot can give you. The writers still share one version number.
+- **Old event shapes:** not fixed. The snapshot is built from the events, so every rebuild still reads every event the person ever produced, in every shape it was ever written in.
+
+Snapshots also add a second thing to keep correct. Change the fold, and every snapshot written by the old fold is wrong until you rebuild it. Oskar Dudycz, writing on the Event Store (now Kurrent) blog, says snapshots "shouldn't be treated as the foundational part of the system architecture", and suggests treating them as "a last resort when nothing else helps". A process stream doesn't need them, because it never gets long.
+
+# Old Event Shapes
+
+Event payloads are a contract forever. Every event ever written keeps the shape it was written in, so the parser has to read every old shape for as long as the stream is read. The usual tool is an **upcaster**: code that turns an old event shape into the current one before the fold sees it.
+
+A process stream ends. Once a booking is completed, nothing reads its stream to make a decision again. You can move it out of the live table, and its old shapes go with it.
+
+To show this, I gave the 250,000 background bookings timestamps spread over five years, with the payload's `schema` field going up by one each year. Then I moved every booking stream that completed more than a year ago into an archive table, in one statement.
+
+```sql
+WITH ended AS (
+  SELECT stream_id FROM events
+  WHERE stream_type = 'Booking' AND event_type = 'BookingCompleted' AND timestamp < now() - interval '1 year'
+), moved AS (
+  DELETE FROM events e USING ended
+  WHERE e.stream_type = 'Booking' AND e.stream_id = ended.stream_id
+  RETURNING e.*
+), archived AS (
+  INSERT INTO events_archive SELECT * FROM moved RETURNING 1
+)
+SELECT count(*) FROM archived;
+```
+
+Here is the payload schema of the live booking events before and after the move.
+
+```
+live events by payload schema, before: v1=199924 v2=200020 v3=200020 v4=200020 v5=200016
+moved 799436 events to events_archive in 3.04s
+live events by payload schema, after: v4=548 v5=200016
+```
+
+The live table went from five payload shapes to two, and the 548 `v4` events are bookings that completed just inside the one-year cut-off. The `v1` to `v3` upcasters can now be deleted from the code that handles commands. They're only needed by whatever reads the archive.
+
+The split here comes from how I generated the data, so the exact numbers aren't the point. The point is that this query has nothing to select for a person stream. A person stream never has a `Completed` event. A person who signed up five years ago has `v1` events in the stream you load on every command, and they always will.
+
+# "Everything This Person Did"
+
+The obvious question about process streams: if a person's history is spread over thousands of streams, how do you show it? With a person stream, it's one read.
+
+With process streams, it's a query. Each booking's first event has `person_id`, so find the person's booking streams, then read all their events. I timed it for the person with 2,500 bookings (10,000 events), first with no index, then with a partial expression index on just the events that name a person.
+
+```sql
+CREATE INDEX events_person_id ON events ((payload->>'person_id'))
+  WHERE stream_type = 'Booking' AND event_type = 'BookingRequested';
+```
+
+The index is small, because only one event in four names a person.
+
+```
+== everything person p-10000 did, across 2500 booking streams ==
+no index on person_id:      10000 events, p50 113.41ms
+partial expression index:   10000 events, p50 13.82ms
+index size: 3416 kB (events table incl. indexes: 896 MB)
+for comparison, fold the 10000-event person stream: p50 12.39ms
+```
+
+With the index, reading a person's whole history from 2,500 process streams costs about the same as folding the same 10,000 events from one person stream. The difference is **when** you pay it. With process streams, you pay it when someone asks for the history: a support screen, an export, an audit. With a person stream, you pay it on every command that touches the person.
+
+If that history is read often, it's also a good fit for a **projection**: a table that is updated as events are written, with one row per event or per booking, keyed by `person_id`. That's a read model, and it can be rebuilt from the events at any time.
+
+# Who Changed This, and When?
+
+The objection I hear most: "If the person is a table, we lose the history of the person."
+
+You don't, if you're clear about what's a fact about the person and what's a fact about something that happened. The person's current email is a fact about the person, and it lives in the row. **Changing** the email is a process. It's requested, a code is sent, the code is confirmed or it expires. That's a stream with a beginning and an end, it names the `person_id`, and it records who asked, when and from where. When it completes, it updates the row.
+
+The same goes for "who invited this person?". That isn't a column on `person`. It's a fact about an act, so it belongs in the event that recorded the invitation, on the invitation's stream. A column like `invited_by` stores one past act as if it were current state, and it can't tell you anything about the second invitation.
+
+So the audit trail is still events. It's just filed under the thing that happened, not the thing it happened to.
+
+# Where This Differs From the Usual Advice
+
+Most introductions to event sourcing use long-lived things as their examples. Martin Fowler's *Event Sourcing* article tracks ships, and says "an Account is itself an example of Event Sourcing". Greg Young's *CQRS Documents* use aggregates such as an inventory item, and treat a long stream as a normal case: "there may be a huge number of events for some aggregates. This can happen quite often". His answer is the rolling snapshot.
+
+The advice from people who run these systems has moved toward short streams. Oskar Dudycz's *How To Model Event-Sourced Systems Efficiently* on the Kurrent blog says "the longer that stream gets, the longer it takes to read all of the events", and suggests modelling a cash register as a series of shifts rather than one endless stream. That pattern is called **closing the books**, from accounting: at the end of each period you carry forward a summary and start a new stream. His snapshots article adds that "if our stream is short-lived, schema versioning will be easier".
+
+My rule goes one step further. Closing the books still gives the entity a stream, cut into periods. That works when the business has a real cycle, like a shift or a financial year. Most long-lived entities don't. A person has no natural shift. So instead of inventing a period, I don't give the person a stream at all. The person is a row, and the cycles are the processes they take part in. Each booking or application **is** a closed book.
+
+## When the Rule Is Wrong
+
+- **The entity's history is the product.** A ledger account is a long-lived entity, and its stream of postings is the whole point. Keep the stream, and close the books each period, the way accountants do.
+- **The entity has a few events over its whole life.** A document that is drafted, approved and archived is fine as a stream. It's really a process that happens to have a name.
+- **A rule needs every write to the entity to be serialised.** If every change to the entity has to see every other change, a stream (or a row lock on every write) is what you want. Check that the rule really covers every write first. In my experience, it usually covers a few.
+
+# Summary
+
+- Give a stream to a process that starts and ends. Give a long-lived entity a table, and name it by id in the processes.
+- On my machine, a person stream cost about 1.1 microseconds per event to load and fold, on every command, with no upper bound. A booking stream stayed at 0.05ms.
+- Longer streams conflict more. Two writers at the same rate conflicted on 2% of commands on a 10-event stream and 44% on a 100,000-event stream.
+- Snapshots fix load time. They don't fix write conflicts or old event shapes.
+- Process streams can be archived when they end. An entity stream can't, so its oldest event shape is parsed forever.
+- A rule that spans processes needs a lock on the entity's row. Without one, my "at most 3" rule let through 10.
+- "Everything this person did" is an indexed query or a projection, paid for when someone asks rather than on every write.
+
+# References
+
+[CQRS Documents | Greg Young](https://cqrs.wordpress.com/wp-content/uploads/2010/11/cqrs_documents.pdf)
+
+[Event Sourcing | Martin Fowler](https://martinfowler.com/eaaDev/EventSourcing.html)
+
+[How To Model Event-Sourced Systems Efficiently | Kurrent Blog](https://kurrentdb.kurrent.io/blog/how-to-model-event-sourced-systems-efficiently/)
+
+[Snapshots in Event Sourcing | Kurrent Blog](https://kurrentdb.kurrent.io/blog/snapshots-in-event-sourcing/)
+
+[Closing the Books in Practice | Oskar Dudycz](https://event-driven.io/en/closing_the_books_in_practice/)
+
+[Unique Constraints | PostgreSQL Documentation](https://www.postgresql.org/docs/current/ddl-constraints.html#DDL-CONSTRAINTS-UNIQUE-CONSTRAINTS)
+
+[Error Codes | PostgreSQL Documentation](https://www.postgresql.org/docs/current/errcodes-appendix.html)
+
+[Row-Level Locks | PostgreSQL Documentation](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
+
+[Indexes on Expressions | PostgreSQL Documentation](https://www.postgresql.org/docs/current/indexes-expressional.html)
+
+[Partial Indexes | PostgreSQL Documentation](https://www.postgresql.org/docs/current/indexes-partial.html)
+
+[Data-Modifying Statements in WITH | PostgreSQL Documentation](https://www.postgresql.org/docs/current/queries-with.html#QUERIES-WITH-MODIFYING)
