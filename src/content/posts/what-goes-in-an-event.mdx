@@ -1,0 +1,594 @@
+---
+title: "What Goes in an Event's Payload"
+slug: "what-goes-in-an-event"
+date: "2026-12-13"
+hero: "/images/what-goes-in-an-event-hero.jpg"
+description: "_13th December 2026 · 17 minute read_"
+type: "post"
+---
+
+
+> In an event-sourced system, every field you put in an event's payload is a field you must be able to read forever. This post gives one rule for what earns a place there, puts request context in metadata set by middleware, and builds a report from events that already exist instead of adding a new one. Everything runs against a small **Go** and **PostgreSQL** event store, including the two ways a derived report goes wrong: metadata nobody validated, and a source table that gets purged.
+
+# Context
+
+An event store keeps a list of things that happened. Each event is a row, and the current state of anything is worked out by reading its events in order. Nothing is updated in place. That makes events cheap to write and expensive to change, because the rows you wrote two years ago are still there and your code still has to read them.
+
+The question I get asked most in design reviews is a small one: *should this go in the event?* Someone needs to know which device an applicant used, or which staff member sent an invite, or how an application reached us, and the first idea is nearly always a new field or a new event.
+
+The rule I use now is short.
+
+**A payload field must be used by one of three things: a later decision (a command checking whether it's allowed to run), a later event, or a read model.** Request context, such as who sent the request, from which IP, with which client, under which trace, goes in the event's **metadata**, set once by middleware. Reports and evidence are **derived** by a query over events you already store, not by adding a new event.
+
+The rest of this post is the reasoning behind each part, and a repro that shows what each part costs.
+
+## Building Blocks
+
+- **PostgreSQL 17.12** (the `postgres:17` Docker image)
+- **Go 1.26.4**
+- **pgx v5.13.0**
+- **Docker 29**
+
+The event store is about 140 lines of **Go**. It's a simplified version of the one I work with every day, with the same shape: one `events` table, and the payload and metadata stored in separate `jsonb` columns.
+
+# The Rule as a Flowchart
+
+For each field you want to record, ask these questions in order.
+
+```mermaid
+flowchart LR
+    F[A field] --> D[Used by a<br/>later step?]
+    D -- yes --> P[Payload]
+    D -- no --> R[About the<br/>request?]
+    R -- yes --> M[Metadata]
+    R -- no --> Q[Can a query<br/>answer it?]
+    Q -- yes --> V[Derive it]
+    Q -- no --> N[Maybe a<br/>new event]
+```
+
+A later step is a command that decides on the field, a later event that uses it, or a read model that shows it.
+
+The last box is real. Sometimes a new event is the right answer, and there's a section on that near the end. But it should be the last question you ask, not the first.
+
+# The Event Store
+
+Here's the table.
+
+```sql
+CREATE TABLE IF NOT EXISTS events (
+	position    bigserial   PRIMARY KEY,
+	stream_id   text        NOT NULL,
+	version     int         NOT NULL,
+	event_type  text        NOT NULL,
+	recorded_at timestamptz NOT NULL DEFAULT now(),
+	metadata    jsonb       NOT NULL,
+	payload     jsonb       NOT NULL,
+	UNIQUE (stream_id, version)
+);
+```
+
+A stream is the history of one thing, here one application. `version` is the event's place in that stream, and the unique constraint stops two writers from both appending version 3.
+
+The payload and the metadata are in separate columns on purpose. In the event store I work with, the code that rebuilds state from a stream doesn't select the `metadata` column at all. It reads `event_type` and `payload`, nothing else. So no decision can depend on metadata, because the code that makes decisions never sees it. Metadata is there for people who ask questions later.
+
+# Metadata, Set Once by Middleware
+
+Request context belongs to the request, not to any one event. If a handler has to copy the IP address into every event it writes, sooner or later one handler forgets. So it's set once, at the edge, and the store writes it onto every event in that request.
+
+The metadata is a small struct, and it travels in the request's `context.Context`.
+
+```go
+type Origin struct {
+	IP        string `json:"ip,omitempty"`
+	UserAgent string `json:"userAgent,omitempty"`
+	Client    string `json:"client,omitempty"`
+}
+
+type Metadata struct {
+	TraceID    string  `json:"traceId,omitempty"`
+	StaffEmail string  `json:"staffEmail,omitempty"`
+	Origin     *Origin `json:"origin,omitempty"`
+}
+
+type metadataKey struct{}
+
+func MetadataFrom(ctx context.Context) Metadata {
+	meta, _ := ctx.Value(metadataKey{}).(Metadata)
+	return meta
+}
+
+func WithMetadata(ctx context.Context, change func(*Metadata)) context.Context {
+	meta := MetadataFrom(ctx)
+	if meta.Origin != nil {
+		origin := *meta.Origin
+		meta.Origin = &origin
+	}
+	change(&meta)
+	return context.WithValue(ctx, metadataKey{}, meta)
+}
+```
+
+`WithMetadata` is the important part. It **merges**: it reads what's already there, changes one thing, and stores the result. It never replaces the whole value. That lets several middlewares each add what they know without knowing about each other.
+
+It also copies `Origin` before changing it. `Metadata` is copied by value, but `Origin` is a pointer, so without that copy a change made deeper in the request would change the parent context's metadata too. A context value is meant to be read-only, and that's an easy rule to break by accident with a pointer inside a struct.
+
+Two middlewares use it. The first records where the request came from. The trace ID is the second part of the W3C `traceparent` header.
+
+```go
+func OriginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := WithMetadata(r.Context(), func(m *Metadata) {
+			if parts := strings.Split(r.Header.Get("Traceparent"), "-"); len(parts) == 4 {
+				m.TraceID = parts[1]
+			}
+			ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+			m.Origin = &Origin{
+				IP:        ip,
+				UserAgent: r.UserAgent(),
+				Client:    r.Header.Get("X-Client"),
+			}
+		})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+The second adds the staff member's email, when there is one. In a real service this would come from the authentication middleware, not a plain header.
+
+```go
+func StaffMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		email := r.Header.Get("X-Staff-Email")
+		if email == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx := WithMetadata(r.Context(), func(m *Metadata) { m.StaffEmail = email })
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+The store's `Append` takes the metadata from the context and writes it beside each payload.
+
+```go
+func (s Store) Append(ctx context.Context, streamID string, version int, events ...Event) error {
+	meta, err := json.Marshal(MetadataFrom(ctx))
+	if err != nil {
+		return err
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, event := range events {
+		version++
+		payload, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx,
+			`INSERT INTO events (stream_id, version, event_type, metadata, payload)
+			 VALUES ($1, $2, $3, $4, $5)`,
+			streamID, version, event.Type(), meta, payload)
+		if err != nil {
+			return fmt.Errorf("append %s: %w", event.Type(), err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+```
+
+And the handler doesn't mention any of it. It records what happened, and nothing about who asked.
+
+```go
+mux.HandleFunc("POST /applications/{id}/invite", func(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	err := s.Append(r.Context(), id, 0, InviteSent{ApplicationID: id, Channel: "email"})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+})
+```
+
+The demo sends two requests through `OriginMiddleware(StaffMiddleware(mux))`: a staff member sends an invite from the staff portal, then the applicant starts the application on a phone.
+
+```
+$ go run ./cmd/demo middleware
+$ psql -c "SELECT version, event_type, metadata FROM events ORDER BY position"
+
+/applications/app-1/invite 200 OK
+/applications/app-1/start 200 OK
+ version |     event_type      |                                                                                     metadata
+---------+---------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+       1 | Invite Sent         | {"origin": {"ip": "127.0.0.1", "client": "staff-portal", "userAgent": "Mozilla/5.0 (Macintosh)"}, "traceId": "4bf92f3577b34da6a3ce929d0e0e4736", "staffEmail": "sam@example.com"}
+       2 | Application Started | {"origin": {"ip": "127.0.0.1", "client": "web", "userAgent": "Mozilla/5.0 (iPhone)"}, "traceId": "0af7651916cd43dd8448eb211c80319c"}
+(2 rows)
+```
+
+The staff middleware ran after the origin middleware and added `staffEmail` without wiping `origin`. The applicant's request has no staff email, so the key isn't there. And the payloads stayed small: `{"channel": "email", "applicationId": "app-1"}` and `{"applicationId": "app-1"}`.
+
+This isn't a new idea. **KurrentDB** (formerly **EventStoreDB**) stores metadata as a separate part of every event, and its client docs describe it as *"additional information alongside your event that is not part of the event itself"*, such as *"correlation IDs, timestamps, access information"*.
+
+# What a Payload Field Costs
+
+A payload field looks free on the day you add it. The cost comes later, because every event already written keeps the shape it had when it was written.
+
+Let's say version 1 of `Application Submitted` had a `broker` field. Nothing ever decided on it, so version 2 removes it and adds `termMonths`, which a new rule does use.
+
+```go
+type ApplicationSubmittedV2 struct {
+	ApplicationID string `json:"applicationId"`
+	Amount        int    `json:"amount"`
+	TermMonths    int    `json:"termMonths"`
+}
+```
+
+The rows written by version 1 still look like this.
+
+```json
+{"applicationId": "app-old", "amount": 5000, "broker": "acme"}
+```
+
+The parser decodes each payload into the current struct. Here it is twice: once with the default `json.Decoder`, and once with `DisallowUnknownFields`, which turns an unknown key into an error.
+
+```
+$ go run ./cmd/demo versions
+
+strict=false
+  err:    <nil>
+  events: [{ApplicationID:app-old Amount:5000 TermMonths:0} {ApplicationID:app-old}]
+strict=true
+  err:    read app-old: json: unknown field "broker"
+```
+
+The lenient decoder ignores `broker`. The **Go** docs say so: *"By default, object keys which don't have a corresponding struct field are ignored."* The strict decoder refuses, and because one event can't be read, the **whole stream** can't be read. Every command on that application now fails.
+
+Strict decoding is a good habit for request bodies, where an unknown field usually means a client bug. It's the wrong habit for stored events. Your old rows are not a client you can ask to change.
+
+Greg Young's book on versioning event-sourced systems calls the lenient approach *weak schema*, and gives its rules in three lines.
+
+- *"Exists on json and instance -> value from json"*
+- *"Exists on json but not on instance -> NOP"*
+- *"Exists on instance but not in json -> default value"*
+
+The third rule is the quiet one. The old row has no `termMonths`, so it decodes as `0`. Is that a real zero, or an event from before the field existed? An `int` can't tell you. A pointer can.
+
+```go
+type ApplicationSubmitted struct {
+	ApplicationID string `json:"applicationId"`
+	Amount        int    `json:"amount"`
+	TermMonths    int    `json:"termMonths"`
+	Deposit       *int   `json:"deposit"`
+}
+```
+
+Decoding the old row and a new row that really does say zero:
+
+```
+$ go run ./play
+
+strict=false event={ApplicationID:app-old Amount:5000 TermMonths:0 Deposit:<nil>} err=<nil>
+strict=true  event={ApplicationID:app-old Amount:5000 TermMonths:0 Deposit:<nil>} err=json: unknown field "broker"
+old row: termMonths=0 deposit set=false
+new row: termMonths=0 deposit set=true
+```
+
+[Run it on the Go Playground](https://go.dev/play/p/c2nu4Q2DTOy).
+
+`termMonths` reads as `0` for both, so any rule that uses it can't tell them apart. `deposit` is `nil` for the old row and set for the new one. So a field that's added later must either be a pointer, or have a zero value that means "not known" to every rule that reads it. That's a decision you make once and live with for the life of the stream.
+
+The same book is firm about renaming. With weak schema, *"you are no longer allowed to rename something"*, because a renamed field is a missing field to every old row.
+
+## Removing an Event Type
+
+Removing a whole event type is worse than removing a field. The parser maps each `event_type` string to a struct, and it has to know every type that was ever written.
+
+```
+$ go run ./cmd/demo versions
+
+Withdrawn unregistered
+  err:    read app-old: unknown event type "Application Withdrawn"
+```
+
+One `Application Withdrawn` event from two years ago, and that application's stream can't be loaded at all. The parser could skip unknown types instead, but then the state you rebuild is wrong without any error: the application looks like it was never withdrawn. A failure you can see is better than that, but neither is good. In practice an event type, once written, is registered forever.
+
+## The Cost Nobody Counts
+
+A new event type also has to be applied everywhere that folds a stream. In my event store, that's at least four places: the fold that decides whether a command may run, the fold that builds the read model, and the code that runs side effects in the commit transaction, of which there are two because two different writers append to the same streams.
+
+Nothing makes them agree. I've seen an event added to three of the four, where the service did the right thing and then reported the wrong state. No error, and no failing unit test, because the tests stubbed the read model. Only the end-to-end API suite noticed.
+
+Metadata has none of this cost. No fold reads it, so a new key needs no fold changes, no parser change, and no versioning. Removing a key from the middleware means new rows don't have it. Old rows still do, and nothing breaks.
+
+# Deriving a Report Instead
+
+Here's the kind of request that starts the argument. Someone needs evidence, for each application, of how it reached us: who invited the applicant, by which channel, what device they started on, and how many times they opened the invite link first.
+
+The first design is a new event, `Origin Recorded`, written alongside `Application Started`, holding all of that. But look at where each piece already lives.
+
+- **Who invited them:** `staffEmail` in the metadata of `Invite Sent`.
+- **Which channel:** `channel` in the payload of `Invite Sent`. It's in the payload because the reminder rule decides on it.
+- **Which device, from where:** `origin` in the metadata of `Application Started`.
+- **When:** `recorded_at` on both events.
+- **Link opens:** a `link_views` table, written by the page that serves the link.
+
+Only the last one isn't on the stream. Everything else is already stored.
+
+For the repro I generated two years of history: 2,000 applications, one about every 8 hours and 40 minutes, each with `Invite Sent` and `Application Started`, 70% with `Application Submitted`, and one to three link views each. The report is a view.
+
+```sql
+CREATE OR REPLACE VIEW application_origin AS
+SELECT invite.stream_id                                AS application_id,
+       invite.recorded_at                              AS invited_at,
+       invite.metadata ->> 'staffEmail'                AS invited_by,
+       invite.payload ->> 'channel'                    AS channel,
+       started.recorded_at                             AS started_at,
+       started.metadata #>> '{origin,client}'          AS started_on,
+       started.metadata #>> '{origin,ip}'              AS started_from_ip,
+       started.metadata #>> '{origin,userAgent}'       AS user_agent,
+       (SELECT count(*) FROM link_views v
+         WHERE v.application_id = invite.stream_id
+           AND v.viewed_at <= started.recorded_at)     AS link_views_before_start
+FROM events invite
+JOIN events started
+  ON started.stream_id = invite.stream_id
+ AND started.event_type = 'Application Started'
+WHERE invite.event_type = 'Invite Sent';
+```
+
+`->>` reads one key as text, and `#>>` follows a path into nested objects. Two applications, one from nearly two years ago and one from last month:
+
+```
+$ psql -c "SELECT application_id, floor(extract(day FROM now() - invited_at) / 30) AS months_ago,
+                  invited_by, started_on, link_views_before_start
+           FROM application_origin WHERE application_id IN ('app-100', 'app-1900') ORDER BY 1"
+
+ application_id | months_ago |    invited_by     | started_on | link_views_before_start
+----------------+------------+-------------------+------------+-------------------------
+ app-100        |         23 | priya@example.com | ios        |                       2
+ app-1900       |          1 | priya@example.com | ios        |                       3
+(2 rows)
+```
+
+The view didn't exist when `app-100` was written. It answers for it anyway, because the answer was already in the events. **A derived report backfills itself.** If `Origin Recorded` had shipped today instead, it would cover today's applications and none of the 2,000 before them. A new event only exists from the day it ships.
+
+Here's the whole history, grouped by quarters since the invite.
+
+```
+$ psql -c "SELECT floor(extract(day FROM now() - invited_at) / 91) AS quarters_ago,
+                  count(*) AS applications, count(started_on) AS with_client,
+                  count(user_agent) AS with_user_agent,
+                  round(avg(link_views_before_start), 2) AS avg_link_views
+           FROM application_origin GROUP BY 1 ORDER BY 1 DESC"
+
+ quarters_ago | applications | with_client | with_user_agent | avg_link_views
+--------------+--------------+-------------+-----------------+----------------
+            8 |            5 |           5 |               0 |           1.80
+            7 |          252 |         252 |               0 |           1.95
+            6 |          252 |         252 |               0 |           1.98
+            5 |          252 |         252 |               3 |           1.98
+            4 |          252 |         252 |             252 |           1.89
+            3 |          252 |         252 |             252 |           2.12
+            2 |          252 |         252 |             252 |           1.93
+            1 |          252 |         252 |             252 |           2.06
+            0 |          231 |         231 |             231 |           2.02
+(9 rows)
+```
+
+Every application has a client. But for applications more than about 15 months old, almost nothing has a user agent.
+
+## Metadata Isn't Validated
+
+That gap is on purpose in the repro, and it's the most common way metadata goes wrong in real life. The older middleware wrote the user agent under a different key, `ua`. A payload change like that would have broken the parser, and someone would have noticed. A metadata change breaks nothing. The rows are written, the report reads `NULL`, and nobody finds out until someone needs the evidence.
+
+You can find drift like this by counting the keys that are actually there.
+
+```
+$ psql -c "SELECT k AS origin_key, count(*)
+           FROM events, jsonb_object_keys(metadata -> 'origin') k
+           WHERE event_type = 'Application Started' GROUP BY k ORDER BY k"
+
+ origin_key | count
+------------+-------
+ client     |  2000
+ ip         |  2000
+ ua         |   758
+ userAgent  |  1242
+(4 rows)
+```
+
+Once you know, the report can read both keys.
+
+```
+$ psql -c "SELECT count(*) FILTER (WHERE metadata #>> '{origin,userAgent}' IS NOT NULL) AS strict_key,
+                  count(coalesce(metadata #>> '{origin,userAgent}', metadata #>> '{origin,ua}')) AS either_key,
+                  count(*)
+           FROM events WHERE event_type = 'Application Started'"
+
+ strict_key | either_key | count
+------------+------------+-------
+       1242 |       2000 |  2000
+(1 row)
+```
+
+So the metadata struct deserves the same care as a payload struct: one type, owned in one place, with its JSON tags treated as a contract. Renaming a metadata key won't break a stream, but it will quietly break every report that reads it.
+
+# The Retention Trap
+
+The report has one input that isn't an event: `link_views`. Like a lot of activity data, it has a retention job that deletes rows older than 12 months.
+
+```
+$ psql -c "DELETE FROM link_views WHERE viewed_at < now() - interval '12 months'"
+
+DELETE 1969
+```
+
+Same query as before.
+
+```
+ application_id | months_ago |    invited_by     | started_on | link_views_before_start
+----------------+------------+-------------------+------------+-------------------------
+ app-100        |         23 | priya@example.com | ios        |                       0
+ app-1900       |          1 | priya@example.com | ios        |                       3
+(2 rows)
+```
+
+`app-100` went from 2 link views to 0. Not `NULL`, not an error: a confident, wrong zero. The summary is the same.
+
+```
+ quarters_ago | applications | with_client | with_user_agent | avg_link_views
+--------------+--------------+-------------+-----------------+----------------
+            8 |            5 |           5 |               0 |           0.00
+            7 |          252 |         252 |               0 |           0.00
+            6 |          252 |         252 |               0 |           0.00
+            5 |          252 |         252 |               3 |           0.00
+            4 |          252 |         252 |             252 |           0.02
+            3 |          252 |         252 |             252 |           2.12
+            2 |          252 |         252 |             252 |           1.93
+            1 |          252 |         252 |             252 |           2.06
+            0 |          231 |         231 |             231 |           2.02
+(9 rows)
+```
+
+Read cold, this says applicants a year ago never opened their invite links. They did. The rows were deleted.
+
+**A derived view is only as durable as its shortest-lived source.** Before you choose to derive a record instead of storing it, check every input it reads, and check each one is kept at least as long as the record must be. The events here are kept for the life of the application. The link views are kept for a year. If the evidence has to last seven years, this view can't provide it.
+
+There are three honest ways out.
+
+1. **Say "unknown" instead of zero.** If the view knows the retention period, it can return `NULL` for the range it can no longer see.
+
+```
+$ psql -c "CREATE VIEW link_views_known AS
+           SELECT application_id,
+                  CASE WHEN invited_at < now() - interval '12 months' THEN NULL
+                       ELSE link_views_before_start END AS link_views_before_start
+           FROM application_origin"
+$ psql -c "SELECT application_id, link_views_before_start FROM link_views_known
+           WHERE application_id IN ('app-100','app-1900') ORDER BY 1"
+
+ application_id | link_views_before_start
+----------------+-------------------------
+ app-100        |
+ app-1900       |                       3
+(2 rows)
+```
+
+2. **Keep the source as long as the evidence.** Change the retention job, if the data is allowed to be kept that long.
+3. **Record the fact on the stream when it happens.** This is the case where a new event, or a new payload field, is the right answer. If the number of link opens before starting is needed as evidence for seven years, and the only other place it lives is deleted after one, then it has to be written down at the time. The stream lives as long as the application does.
+
+The first one is the least you should do, whichever you choose. A report that can't answer should say so.
+
+# Querying Metadata at Scale
+
+A view over `jsonb` is easy to write, and it's fine for 5,000 events. With 3 million events (a 902 MB table), here's a simple question: which events did one staff member cause?
+
+```
+postgres=# SET max_parallel_workers_per_gather = 0;
+postgres=# EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON)
+           SELECT count(*) FROM big WHERE metadata ->> 'staffEmail' = 'staff-42@example.com';
+
+ Aggregate (actual rows=1 loops=1)
+   ->  Seq Scan on big (actual rows=5000 loops=1)
+         Filter: ((metadata ->> 'staffEmail'::text) = 'staff-42@example.com'::text)
+         Rows Removed by Filter: 2995000
+ Planning Time: 0.033 ms
+ Execution Time: 221.536 ms
+```
+
+A sequential scan over every row, to find 5,000. Fine for a monthly report, not for a page someone loads.
+
+The obvious fix is a GIN index on the whole `metadata` column, and it has a trap. A GIN index on `jsonb` supports operators like containment (`@>`), not `->>` equality. Same query, after creating the index:
+
+```
+postgres=# CREATE INDEX big_meta_gin ON big USING GIN (metadata jsonb_path_ops);
+postgres=# EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON)
+           SELECT count(*) FROM big WHERE metadata ->> 'staffEmail' = 'staff-42@example.com';
+
+ Aggregate (actual rows=1 loops=1)
+   ->  Seq Scan on big (actual rows=5000 loops=1)
+         Filter: ((metadata ->> 'staffEmail'::text) = 'staff-42@example.com'::text)
+         Rows Removed by Filter: 2995000
+ Planning Time: 0.057 ms
+ Execution Time: 350.505 ms
+```
+
+Still a sequential scan. The query has to be written with `@>` to use it.
+
+```
+postgres=# EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON)
+           SELECT count(*) FROM big WHERE metadata @> '{"staffEmail":"staff-42@example.com"}';
+
+ Aggregate (actual rows=1 loops=1)
+   ->  Bitmap Heap Scan on big (actual rows=5000 loops=1)
+         Recheck Cond: (metadata @> '{"staffEmail": "staff-42@example.com"}'::jsonb)
+         Heap Blocks: exact=5000
+         ->  Bitmap Index Scan on big_meta_gin (actual rows=5000 loops=1)
+               Index Cond: (metadata @> '{"staffEmail": "staff-42@example.com"}'::jsonb)
+ Planning Time: 0.057 ms
+ Execution Time: 5.933 ms
+```
+
+If you know which key you'll filter on, an ordinary B-tree index on the expression is smaller and faster, and works with the `->>` query as written. Only a third of the events have a staff email, so a partial index that skips the rest is smaller again. Where I ran a query twice, the second time is shown. The insert column is the time to insert 300,000 rows into an empty copy of the table with only that one extra index, two runs each.
+
+| Index on `metadata` | Query | Time | Index size | Insert 300k rows |
+|---|---|---|---|---|
+| None | `->> 'staffEmail' =` | 222 ms | | 0.56 to 0.68 s |
+| GIN `jsonb_path_ops` | `->> 'staffEmail' =` | 351 ms (not used) | 131 MB | |
+| GIN `jsonb_path_ops` | `@> '{"staffEmail": ...}'` | 5.9 ms | 131 MB | 1.00 s |
+| B-tree on `(metadata ->> 'staffEmail')` | `->> 'staffEmail' =` | 1.8 ms | 20 MB | |
+| Partial B-tree, `WHERE metadata ? 'staffEmail'` | `->> 'staffEmail' =` plus `metadata ? 'staffEmail'` | 3.2 ms | 7 MB | 0.68 to 0.71 s |
+
+These are one or two runs each on a laptop in **Docker**, with parallel workers turned off, so read the sizes more than the times. Two things hold up. The GIN index is more than six times the size of the B-tree, and it added between half and three-quarters again to insert time on this table. And a partial index needs the query to repeat its `WHERE` condition, or the planner won't use it.
+
+Most metadata is never queried, so it doesn't need an index. When a key becomes a column people filter on every day, give it its own expression index, and if it's that important, ask whether it should have been a real column.
+
+# When a New Event Is the Right Answer
+
+Everything above argues against adding things. Here's when you should.
+
+- **A later decision uses it.** If a rule says the person who approves an application can't be the person who invited the applicant, then the inviter is no longer request context. A command decides on it, so it goes in the payload of `Invite Sent`. Remember the code that folds the stream doesn't read metadata.
+- **Something happened that no event records.** A query can only derive what's already stored. If the applicant opening the link matters to a decision or to long-lived evidence, then "Link Opened" is a real event in that process, not a report.
+- **An input won't last as long as the answer must.** That's the retention trap. Write it down while you still have it.
+
+What these have in common is that each one names a reader. That's the test from the start of the post, the other way round. For each field, name the later decision, event or read model that uses it. If you can name one, it's payload. If you can't, it's metadata, or it's a query.
+
+# Summary
+
+- A payload field must be used by a later decision, a later event, or a read model. Everything else is metadata or a query.
+- Set request context (IP, user agent, client, staff identity, trace ID) once, in middleware, and **merge** it. Never make a handler copy it into events.
+- Decode stored events leniently. Never rename a field. Make a field added later a pointer, or give its zero value a meaning every rule agrees with.
+- An event type, once written, is registered forever. A new event also means updating every fold that reads the stream, and nothing checks that you did.
+- A report derived from existing events works for events written before the report existed. A new event only covers what happens after it ships.
+- A derived view is only as durable as its shortest-lived source. Check retention before you derive, and make the view say "unknown" when it can't see.
+- Metadata isn't validated. Treat its keys as a contract, count the keys that are actually there, and index the ones people filter on.
+
+# References
+
+[Weak Schema | Versioning in an Event Sourced System, Greg Young](https://leanpub.com/read/esversioning/leanpub-auto-weak-schema)
+
+[Basic Type Based Versioning | Versioning in an Event Sourced System, Greg Young](https://leanpub.com/read/esversioning/leanpub-auto-basic-type-based-versioning)
+
+[Metadata | KurrentDB Python client: Appending events](https://docs.kurrent.io/clients/python/v1.0/appending-events#metadata)
+
+[Event metadata | KurrentDB Documentation](https://docs.kurrent.io/server/v25.0/features/streams#event-metadata)
+
+[json.Unmarshal | Go Documentation](https://pkg.go.dev/encoding/json#Unmarshal)
+
+[json.Decoder.DisallowUnknownFields | Go Documentation](https://pkg.go.dev/encoding/json#Decoder.DisallowUnknownFields)
+
+[context.WithValue | Go Documentation](https://pkg.go.dev/context#WithValue)
+
+[traceparent header | W3C Trace Context](https://www.w3.org/TR/trace-context/#traceparent-header)
+
+[jsonb Indexing | PostgreSQL Documentation](https://www.postgresql.org/docs/current/datatype-json.html#JSON-INDEXING)
+
+[jsonb Containment and Existence | PostgreSQL Documentation](https://www.postgresql.org/docs/current/datatype-json.html#JSON-CONTAINMENT)
+
+[JSON Functions and Operators | PostgreSQL Documentation](https://www.postgresql.org/docs/current/functions-json.html)
+
+[Indexes on Expressions | PostgreSQL Documentation](https://www.postgresql.org/docs/current/indexes-expressional.html)
+
+[Partial Indexes | PostgreSQL Documentation](https://www.postgresql.org/docs/current/indexes-partial.html)
